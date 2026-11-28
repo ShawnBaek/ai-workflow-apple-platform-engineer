@@ -50,13 +50,38 @@ Cancellation cannot interrupt `Data(contentsOf:)` midway. Bound file size and
 keep blocking operations out of cooperative-executor hot paths. Use the
 project's existing worker instead of adding a new layer for this example.
 
-## Item 8 — Avoid locks on the main thread
+Where the target builds with Swift 6.2 or later, a `@concurrent` function is the
+shorter form. It always runs off the caller's actor and stays in the caller's
+task, so cancellation and priority carry over without a handler:
+```swift
+@concurrent nonisolated func loadNotes(from url: URL) async throws -> [Note] {
+  let data = try Data(contentsOf: url)
+  try Task.checkCancellation()
+  return try JSONDecoder().decode([Note].self, from: data)
+}
+```
 
-A lock waiting on a background actor blocks the UI just as hard as I/O.
+`nonisolated` alone does not reliably move the work. With the
+`NonisolatedNonsendingByDefault` upcoming feature, which Xcode's **Approachable
+Concurrency** build setting turns on, a `nonisolated async` function runs on its
+caller's actor ([SE-0461](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0461-async-function-isolation.md)).
+Called from a main-actor view model, it decodes on the main thread. Read the
+target's Swift version and concurrency build settings through
+`xcode-project-workflow` before choosing a form, and confirm where the work ran
+from the thread of the hot frames in Time Profiler, not from the signature.
 
-**Don't** wrap a shared mutable store in `NSLock` and call `.lock()` from a view.
+## Item 8 — Don't make the main thread wait
 
-**Do** model shared mutable state as an `actor`. Actors serialize calls without blocking the main thread.
+A main thread that waits is hung exactly as it is during synchronous I/O: on a lock another thread holds through long work, on a semaphore, on `DispatchQueue.sync`, or on a group's `wait()`.
+
+**Don't** block the main thread until background work finishes, and don't hold a lock across I/O or other long work when the main thread takes the same lock.
+
+**Do** choose by what the state needs:
+
+- **A short critical section with no suspension inside** (a counter, a small dictionary): a lock is fine and keeps the access synchronous. Use `Mutex` from Synchronization (iOS 18 / macOS 15 and later) or `OSAllocatedUnfairLock` (iOS 16 / macOS 13 and later).
+- **State whose operations suspend** (they `await` the network or the disk): an `actor`. Callers suspend instead of blocking a thread.
+
+An actor serializes access to its state, not whole operations. It is reentrant: while one call is suspended at an `await`, another call runs ([actor reentrancy](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0306-actors.md#actor-reentrancy)). A method that checks a cache and then awaits a fetch, called five times for one key before the first fetch returns, starts five fetches. To share one, store the in-flight `Task` under the key before the first `await` and have later callers await that task.
 
 ## Item 9 — Treat `MainActor` boundaries as work — don't ping-pong
 

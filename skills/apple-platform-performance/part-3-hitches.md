@@ -29,7 +29,9 @@ List(photos) { photo in
 }
 ```
 
-For SwiftUI: `AsyncImage` decodes off main automatically. For Core Image / heavy pipelines, do the work in a `Task.detached` then assign.
+Decode at the size you display. For an image much larger than its view, `preparingThumbnail(of:)` or `byPreparingThumbnail(ofSize:)` (iOS 15 and later) decodes a downsampled copy, so memory follows the displayed size instead of the file's pixel size.
+
+`AsyncImage` loads asynchronously, but Apple's documentation does not say where it decodes. Check a scrolling list of `AsyncImage` rows with the Animation Hitches template (Item 14) like any other list. For Core Image or other heavy pipelines, do the work off the main actor (Item 7), then assign.
 
 ## Item 12 — Avoid expensive `.shadow` and rounded corners that force off-screen rendering
 

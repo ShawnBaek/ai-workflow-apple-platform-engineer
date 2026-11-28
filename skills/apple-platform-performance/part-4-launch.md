@@ -11,7 +11,7 @@ Launch types:
 - **Warm:** recently terminated, code/data still in disk cache.
 - **Resumed:** suspended in background, no real "launch."
 
-Target: < ~400 ms cold launch on the slowest supported device.
+Target: first frame within about 400 ms of launch, the goal Apple stated in WWDC19 session 423, [Optimizing App Launch](https://developer.apple.com/videos/play/wwdc2019/423/). The article below gives no number. Measure on the slowest supported device.
 
 Reference: [Reducing your app's launch time](https://developer.apple.com/documentation/xcode/reducing-your-app-s-launch-time)
 
@@ -50,7 +50,9 @@ Core Data / SwiftData / SQLite migrations on launch are a classic launch-killer.
 
 ## Item 18 — Keep `init()` of `App` and root views empty
 
-Anything in `App.init()` runs before the window is on screen. SwiftData stores, `@Environment` setup, AppDelegate boilerplate — fine. Heavy work — bad.
+Anything in `App.init()` runs before the window is on screen. Cheap setup is fine there: dependency wiring, `@Environment` values, AppDelegate boilerplate. Heavy work is not.
+
+Creating a `ModelContainer` or loading a persistent store there is cheap only while no migration is pending. When a schema change ships, that same line runs the migration (Item 17). Before leaving store loading in the launch path, time it with a signpost (Item 21) on a store seeded with the previous model version.
 
 ## Item 19 — Profile with Instruments → App Launch
 

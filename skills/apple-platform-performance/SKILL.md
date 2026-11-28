@@ -62,10 +62,10 @@ Read the matching Part file under [`./`](./) before answering questions in that 
 | Part | Items | When to read |
 |------|-------|--------------|
 | **Part I — SwiftUI body cost & dependency tracking** | 1–6: dependency scope, `Equatable` views, `LazyVStack`, stable `ForEach` IDs, work-outside-body, SwiftUI Instruments | "Body fires 200×/frame", "list scroll feels heavy", "scope my state". [`part-1-body-cost.md`](./part-1-body-cost.md) |
-| **Part II — Hangs** (main-thread blocks) | 7–10: sync I/O off main, actor locks, MainActor batching, Organizer Hangs report | "Tap freezes the app", "Save button hangs", "main thread blocked". [`part-2-hangs.md`](./part-2-hangs.md) |
+| **Part II — Hangs** (main-thread blocks) | 7–10: sync I/O off main, no waiting on main (locks vs actors), MainActor batching, Organizer Hangs report | "Tap freezes the app", "Save button hangs", "main thread blocked". [`part-2-hangs.md`](./part-2-hangs.md) |
 | **Part III — Hitches** (dropped frames) | 11–14: async image decode, off-screen rendering, layout-during-scroll, Animation Hitches instrument | "Scroll stutters", "animation skips", "Hitch Time Ratio is bad". [`part-3-hitches.md`](./part-3-hitches.md) |
 | **Part IV — Launch time** | 15–19: dylib audit, no sync network on launch, defer migrations, empty `App.init()`, App Launch instrument | "Slow cold launch", "splash takes 2s", "pre-main is heavy". [`part-4-launch.md`](./part-4-launch.md) |
-| **Part V — Diagnose before users do** | 20–23: `XCTMetric` perf tests, `os_signpost`, Thread Performance Checker, MetricKit in production | "Gate perf regressions in CI", "wire MetricKit", "measure before optimizing". [`part-5-diagnose-early.md`](./part-5-diagnose-early.md) |
+| **Part V — Diagnose before users do** | 20–23: `XCTMetric` perf tests, signposts (`OSSignposter`), Thread Performance Checker, MetricKit in production | "Gate perf regressions in CI", "wire MetricKit", "measure before optimizing". [`part-5-diagnose-early.md`](./part-5-diagnose-early.md) |
 | **Part VI — CoreML / ANE inference & AVAudio pipeline** | 24–27: lazy model load, ANE compute units, audio pre-buffering, AVAudioSession interrupt handling | "TTS is slow to start", "audio stutters", "CoreML inference is blocking the UI", "audio cuts out after a call". [`part-6-ml-audio.md`](./part-6-ml-audio.md) |
 
 ## When the developer reports a perf issue — the triage script
