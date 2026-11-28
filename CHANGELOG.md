@@ -4,6 +4,11 @@ Notable changes to Apple Platform Engineer, in the format of [Keep a Changelog](
 
 ## [Unreleased]
 
+### Fixed
+
+- **`apple-platform-performance`: off-main work, waiting on main and closure isolation** ([#144]). Item 7 showed only `Task.detached` and never said that a `nonisolated async` function runs on its caller's actor under `NonisolatedNonsendingByDefault` (part of Xcode's Approachable Concurrency setting), so an agent could mark a decode `nonisolated` and still run it on the main thread; it now shows `@concurrent` and says how to confirm where the work ran. Item 8 told agents to replace every lock with an actor; it now separates short critical sections (`Mutex`, `OSAllocatedUnfairLock`) from suspending work, and states that an actor is reentrant, so a cache check followed by an `await` can start the same fetch several times. Item 23 and the `code-review` checklist now cover a closure that is inferred `@MainActor` without a diagnostic: when a framework calls it on another queue it traps at runtime in Swift 6 language mode and silently runs off the main actor in Swift 5 mode. Item 3 drops an unsourced row-count threshold for Apple's "profile, then switch" guidance, the 400 ms launch goal cites WWDC19 session 423, Item 11 no longer claims where `AsyncImage` decodes and adds downsampling, Item 18 no longer calls store creation in `App.init()` safe when a migration is pending, and Item 21 uses `OSSignposter`.
+- **`core-data`: batch requests and store removal** ([#144]). The concurrency reference said `automaticallyMergesChangesFromParent` or an explicit merge keeps the UI context current; a batch insert, update or delete posts no save notification, so it now requires merging the returned object IDs and shows how. The skill also states how to remove a store (`destroyPersistentStore`, then the files), because deleting only the `.sqlite` file leaves the `-wal` and `-shm` sidecars and the data in them.
+
 ## [2.4] - 2026-11-01
 
 Claude Code and Codex sessions can now agree on an approach and review each other's committed work, and Xcode projects use Xcode 27.2's `project.xcproj` format instead of XcodeGen.
@@ -402,3 +407,4 @@ This entry covers the 49 pull requests merged to `main` after 2.0.0-beta.9, whic
 [#139]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/pull/139
 [#141]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/pull/141
 [#142]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/pull/142
+[#144]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/pull/144

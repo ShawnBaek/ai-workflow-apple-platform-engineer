@@ -70,14 +70,14 @@ Don't `Equatable`-ize every view — it has overhead. Use it on expensive bodies
 
 ## Item 3 — `LazyVStack` / `LazyHStack` for long lists, not `VStack`
 
-`VStack` realizes every child immediately. For ≥ ~20 rows or any unknown-length list, switch to lazy.
+`VStack` creates every child up front; a lazy stack creates rows as they are needed on screen. A lazy stack suits a long or unbounded list. Apple's [Creating performant scrollable stacks](https://developer.apple.com/documentation/swiftui/creating-performant-scrollable-stacks) says to start with a standard stack and switch to a lazy one only if profiling shows a worthwhile improvement, so there is no row count that decides it: record the SwiftUI template (Item 6) on a device before and after.
 
-**Don't:**
+**Don't** (for a long list that profiling shows is slow to load):
 ```swift
 ScrollView { VStack { ForEach(items) { ItemRow(item: $0) } } }
 ```
 
-**Do:**
+**Do** (same list, rows created as they are needed):
 ```swift
 ScrollView { LazyVStack { ForEach(items) { ItemRow(item: $0) } } }
 ```

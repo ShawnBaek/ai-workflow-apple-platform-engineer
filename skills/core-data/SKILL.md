@@ -86,6 +86,12 @@ When the developer reports startup failure:
 
 ---
 
+## Removing or replacing a store
+
+A SQLite store is three files: the `.sqlite` file and its `-wal` and `-shm` sidecars. Recent writes can exist only in the `-wal` until a checkpoint moves them. When product behavior requires removing a store (sign-out, account removal, a user-requested reset), remove it through Core Data: `NSPersistentStoreCoordinator.destroyPersistentStore(at:type:options:)` (iOS 15 / macOS 12 and later; `destroyPersistentStore(at:ofType:options:)` before that), then delete the store's files or its folder. Use `replacePersistentStore` to swap one in. Deleting only the `.sqlite` file leaves the sidecars, and with them the user's data. Verify by listing the store's folder afterwards.
+
+---
+
 ## When to route to other skills
 
 - `apple-data`: choose between Core Data, SwiftData, CloudKit sync/sharing, and CloudKit Web Services. Keep Core Data model, migration, context, and mirroring implementation here.
