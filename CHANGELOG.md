@@ -4,6 +4,10 @@ Notable changes to Apple Platform Engineer, in the format of [Keep a Changelog](
 
 ## [Unreleased]
 
+### Changed
+
+- **Design before splitting the work** ([#145], [before coding](skills/apple-platform-engineer/references/before-coding.md#2-design-before-splitting-the-work)). The lead's before-coding steps gain one: when a change touches more than one build target, or is carried out by more than one worker, session or PR, write down what is shared and where it lives, the platform seams and the PR sequence before the first edit and before assigning tasks. UI is built once only where the platforms share a UI framework; otherwise the logic is shared and the views are recorded as a seam. A feature that exists on one platform has its shareable parts moved into shared modules when it is extended to another, instead of being written a second time, and the "do not refactor" rule now says so. The lead's batch-delegation paragraph states that path ownership and merge order are not a design. Reported after a lead session divided a multi-platform release among sessions by file ownership alone, which produced a separate editor per platform. A `ruleConsistency` case keeps the rule and its exception together.
+
 ### Fixed
 
 - **`apple-platform-performance`: off-main work, waiting on main and closure isolation** ([#144]). Item 7 showed only `Task.detached` and never said that a `nonisolated async` function runs on its caller's actor under `NonisolatedNonsendingByDefault` (part of Xcode's Approachable Concurrency setting), so an agent could mark a decode `nonisolated` and still run it on the main thread; it now shows `@concurrent` and says how to confirm where the work ran. Item 8 told agents to replace every lock with an actor; it now separates short critical sections (`Mutex`, `OSAllocatedUnfairLock`) from suspending work, and states that an actor is reentrant, so a cache check followed by an `await` can start the same fetch several times. Item 23 and the `code-review` checklist now cover a closure that is inferred `@MainActor` without a diagnostic: when a framework calls it on another queue it traps at runtime in Swift 6 language mode and silently runs off the main actor in Swift 5 mode. Item 3 drops an unsourced row-count threshold for Apple's "profile, then switch" guidance, the 400 ms launch goal cites WWDC19 session 423, Item 11 no longer claims where `AsyncImage` decodes and adds downsampling, Item 18 no longer calls store creation in `App.init()` safe when a migration is pending, and Item 21 uses `OSSignposter`.
@@ -408,3 +412,4 @@ This entry covers the 49 pull requests merged to `main` after 2.0.0-beta.9, whic
 [#141]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/pull/141
 [#142]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/pull/142
 [#144]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/pull/144
+[#145]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/pull/145
