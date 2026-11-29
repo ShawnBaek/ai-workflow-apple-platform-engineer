@@ -392,6 +392,16 @@
         "skill-maintenance"
       ],
       "why": "Review of the default branch model: feature PRs merge into release/<version>, and github-projects recommended closing keywords without the default-branch condition, which leaves issues open after their PR merges."
+    },
+    {
+      "id": "no-refactor-keeps-shared-extraction",
+      "rule": "The rule against refactoring code the task does not require travels with its exception: extending a feature to another platform moves it into shared modules instead of adding a second implementation.",
+      "statesRule": "do not refactor",
+      "requiresQualifier": "second\\s+implementation",
+      "appliesTo": [
+        "apple-platform-engineer"
+      ],
+      "why": "Maintainer report: a lead session split a multi-platform release across four sessions by file ownership and merge order with no module design. Following the unqualified rule, an iPhone editor form was written beside the Mac editor and an iOS copy of a Mac-only feature was planned, until the owner asked for a shared package and shared components."
     }
   ]
 }
