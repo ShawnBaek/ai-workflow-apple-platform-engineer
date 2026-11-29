@@ -17,26 +17,34 @@ and step 2, and uses its one render in step 6.
 
 ## 2. Design before splitting the work
 
-Skip this step when the change stays inside one target, one layer and one
-writer. When it spans more than one platform target, more than one layer, or
-more than one worker, session or PR, write the shape down before the first
-edit and before any task is assigned:
+Do this step when the change touches more than one build target (an app
+target, an extension or a package), or will be carried out by more than one
+worker, session or PR. Otherwise skip it. Write the shape down before the
+first edit, before the PR split is final and before any task is assigned:
 
 - **What is shared and where it lives.** Logic that more than one target needs
   goes in the project's shared module, a local Swift package unless the project
-  already has another convention. UI that more than one platform shows is one
-  shared component laid out from the available width, not from the device or
-  orientation. Name the modules and their dependency direction.
-- **The platform seams.** List the few places that must differ per platform,
-  such as a PDF view or a drawing surface behind `NSViewRepresentable` and
-  `UIViewRepresentable`. Everything else stays out of the app targets.
+  already has another convention. UI that more than one platform shows is built
+  once when those platforms use the same UI framework: a shared component laid
+  out from the available width, not from the device or orientation. When they
+  do not (UIKit beside AppKit, or a storyboard the feature must keep), share
+  the logic and the view's state and record the views as a platform seam.
+  Name the modules and their dependency direction.
+- **The platform seams.** List the places that must differ per platform, such
+  as a PDF view or a drawing surface wrapped for each platform's view system.
+  New code for this change that is not a seam goes in the shared modules, not
+  in an app target.
 - **A feature that already exists on one platform.** Extending it to another
-  platform means moving it into the shared modules and switching the existing
-  platform over. Do not write a second implementation beside the first. That
-  move is work the task requires, so step 5 does not forbid it. Size it and
-  put it to the user before starting when it is large.
+  platform means moving what can be shared into the shared modules and
+  switching the existing platform over. Do not write a second implementation
+  beside the first. That move is work the task requires, so step 5 does not
+  forbid it. Tell the user its size before starting.
 - **The PR sequence** the dependencies give, each PR leaving every target
-  building and working.
+  building and working. Revise step 1's PR split to match it.
+
+This step decides where code lives. It does not change how the project builds
+its UI or its architecture: the [UI path](../SKILL.md#ui-path) still preserves
+the feature's storyboard, programmatic or hybrid construction.
 
 Brief every worker and session from this design. File ownership and merge
 order keep writers from colliding; they do not decide what is shared, and one

@@ -395,9 +395,9 @@
     },
     {
       "id": "no-refactor-keeps-shared-extraction",
-      "rule": "The rule against refactoring code the task does not require travels with its exception: extending a feature to another platform moves it into shared modules instead of adding a second implementation.",
+      "rule": "The rule against refactoring code the task does not require travels with its exception: moving code into a shared module because the design step calls for it is required work, not a refactor to avoid.",
       "statesRule": "do not refactor",
-      "requiresQualifier": "second\\s+implementation",
+      "requiresQualifier": "step\\s+2's\\s+design\\s+calls\\s+for\\s+it",
       "appliesTo": [
         "apple-platform-engineer"
       ],

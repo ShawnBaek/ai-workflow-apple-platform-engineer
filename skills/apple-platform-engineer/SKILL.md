@@ -26,7 +26,7 @@ For a [small change](../agent-harness/references/small-change-path.md), such as
 restyling one button, follow that path instead of the typical flow below; it
 names the gates that still apply and the triggers that return the work here.
 
-For several assigned tasks, follow [batch delegation](../agent-harness/references/collaboration.md#delegate-a-batch-of-tasks): establish dependencies, effective worker slots and [workspace boundaries](../agent-harness/references/task-workspaces.md), launch only ready independent work, queue the rest, and retain one repository writer. Report actual worker IDs and completed evidence rather than treating a task list as running agents. When the tasks are parts of one feature across platforms or layers, write the [design before the split](references/before-coding.md#2-design-before-splitting-the-work) first and derive the tasks from it: path ownership and merge order prevent collisions, but they are not a design.
+For several assigned tasks, follow [batch delegation](../agent-harness/references/collaboration.md#delegate-a-batch-of-tasks): establish dependencies, effective worker slots and [workspace boundaries](../agent-harness/references/task-workspaces.md), launch only ready independent work, queue the rest, and retain one repository writer. Report actual worker IDs and completed evidence rather than treating a task list as running agents. When the tasks are parts of one feature across build targets, write the [design before the split](references/before-coding.md#2-design-before-splitting-the-work) first and derive the tasks from it: path ownership and merge order prevent collisions, but they are not a design.
 
 ## Understand the task first
 
@@ -127,9 +127,10 @@ gives the order and each client's behavior.
    Split broad work into coherent reviewable PRs. Assign justified model classes
    and give workers the accepted brief without repeating intake.
    Run [before coding](references/before-coding.md): working directory and
-   branch rule, the shared design for work that spans platforms, layers or
-   workers, edge cases before tests, current Apple guidance, reuse without
-   refactoring, and the UI comparison plan.
+   branch rule, the shared design for work that spans build targets or
+   workers (before the PR split and the worker brief are final), edge cases
+   before tests, current Apple guidance, reuse without refactoring, and the UI
+   comparison plan.
 4. Start the first ready implementation slice with one repository writer and,
    when coordinated resources are selected, scoped Apple resource leases. Run useful independent assignments alongside it;
    resource contention queues the affected operation, not the entire task.
