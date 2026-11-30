@@ -5,9 +5,10 @@ import Foundation
 // test slots, Simulator devices, a DerivedData folder, the Sketch app, an archive lane.
 //
 //   resource-queue.sh run --resource <key> [--resource <key>...] [--priority <level>]
-//                         [--label <text>] [--wait <duration>] -- <command> [arguments...]
+//                         [--label <text>] [--wait <duration>] [--in <ticket>]
+//                         -- <command> [arguments...]
 //   resource-queue.sh acquire --resource <key>... [--priority <level>] [--label <text>]
-//                             [--ttl <duration>]
+//                             [--ttl <duration>] [--in <ticket>]
 //   resource-queue.sh wait <ticket> [--timeout <duration>]
 //   resource-queue.sh heartbeat <ticket> [--ttl <duration>]
 //   resource-queue.sh release <ticket> [--force]
@@ -20,10 +21,11 @@ import Foundation
 // `~/Library/Application Support/apple-platform-engineer/resource-queue`) holds every request,
 // changed only while holding an exclusive `flock` on the file beside it. A request names one or
 // more resource keys and is granted when each key has a free slot (one per key unless `capacity`
-// says otherwise) and no request ahead of it wants any of the same keys. A key the same session
-// already holds through a running `acquire` request counts as free for that session, so a
-// session never waits behind its own device ticket; two `run` commands of one session still
-// take turns. Requests are ordered by
+// says otherwise) and no request ahead of it wants any of the same keys. Every request takes its
+// turn, two requests of one session included. The one exception is a request nested in a running
+// one with `--in <ticket>`: the keys that ticket holds are free for it and take no second slot,
+// and it does not wait behind earlier waiting requests, which may be waiting for that ticket.
+// Requests are ordered by
 // priority (`urgent`, `high`, `normal`, `low`), then by arrival; a `normal` or `low` request
 // rises one level for every `APE_QUEUE_AGING_SECONDS` (900) it waits, up to `high`, so it cannot
 // starve.
@@ -68,11 +70,13 @@ struct Ticket: Codable {
   var heartbeatAt: Double
   var ttl: Double
   var processes: [ProcessIdentity]
+  /// The running request this one is nested in (`--in`), or nil.
+  var parent: String?
 
   var isRunning: Bool { grantedAt != nil }
 
   enum CodingKeys: String, CodingKey {
-    case id, sequence, resources, priority, label, session, client, cwd, ttl, processes
+    case id, sequence, resources, priority, label, session, client, cwd, ttl, processes, parent
     case enqueuedAt = "enqueued_at"
     case grantedAt = "granted_at"
     case heartbeatAt = "heartbeat_at"
@@ -272,80 +276,65 @@ func capacity(of resource: String, in state: QueueState) -> Int {
 
 /// Grants every waiting request whose resources all have a free slot, in order. A request that
 /// must keep waiting holds its place on each resource it still needs, so a later one cannot pass
-/// it, except a later one from the session it is waiting for (see `blocks`).
+/// it. A nested request passes them: it waits only for running holders, never for a waiter that
+/// may itself be waiting for the request it is nested in, so no two requests wait for each other.
 func grant(_ state: inout QueueState, now: Double) {
   var inUse = slotsInUse(state)
-  var stillWaiting = [Ticket]()
+  var held = Set<String>()
   for ticket in waiting(state, now: now) {
     let needed = stillNeeded(by: ticket, in: state)
-    let held = Set(
-      stillWaiting.filter { blocks($0, ticket, in: state) }
-        .flatMap { stillNeeded(by: $0, in: state) })
+    let nested = !enclosing(ticket, in: state).isEmpty
     let free = needed.allSatisfy {
-      !held.contains($0) && inUse[$0, default: 0] < capacity(of: $0, in: state)
+      (nested || !held.contains($0)) && inUse[$0, default: 0] < capacity(of: $0, in: state)
     }
     guard free, let index = state.tickets.firstIndex(where: { $0.id == ticket.id }) else {
-      stillWaiting.append(ticket)
+      held.formUnion(needed)
       continue
     }
     state.tickets[index].grantedAt = now
-    // Keys the session already holds take no second slot.
     for resource in needed { inUse[resource, default: 0] += 1 }
   }
 }
 
-/// The slots each key has in use. A session's key counts once, however many of its running
-/// requests name it: a `run` under the session's own `acquire` of a device takes no second slot.
+/// The running requests a request is nested in, innermost first; empty when it is not nested or
+/// its parent no longer runs.
+func enclosing(_ ticket: Ticket, in state: QueueState) -> [Ticket] {
+  var chain = [Ticket]()
+  var next = ticket.parent
+  while let id = next, !chain.contains(where: { $0.id == id }),
+    let parent = state.tickets.first(where: { $0.id == id && $0.isRunning })
+  {
+    chain.append(parent)
+    next = parent.parent
+  }
+  return chain
+}
+
+/// The resources a request needs slots for: those it names, less the ones the requests it is
+/// nested in already hold.
+func stillNeeded(by ticket: Ticket, in state: QueueState) -> [String] {
+  let covered = Set(enclosing(ticket, in: state).flatMap(\.resources))
+  return ticket.resources.filter { !covered.contains($0) }
+}
+
+/// The slots each key has in use: every running request counts the keys it needs, so a nested
+/// request takes no second slot for a key its parent holds.
 func slotsInUse(_ state: QueueState) -> [String: Int] {
   var inUse = [String: Int]()
-  var counted = Set<[String]>()
-  let running = state.tickets.filter(\.isRunning)
-  for ticket in running where ticket.processes.isEmpty {
-    for resource in ticket.resources where counted.insert([ticket.session, resource]).inserted {
-      inUse[resource, default: 0] += 1
-    }
-  }
-  for ticket in running where !ticket.processes.isEmpty {
-    for resource in ticket.resources where !counted.contains([ticket.session, resource]) {
-      inUse[resource, default: 0] += 1
-    }
+  for ticket in state.tickets where ticket.isRunning {
+    for resource in stillNeeded(by: ticket, in: state) { inUse[resource, default: 0] += 1 }
   }
   return inUse
 }
 
-/// The keys a session holds through its running `acquire` requests (other than `except`). A
-/// running `run` request does not count: two commands of one session still take turns.
-func heldByAcquire(_ session: String, except id: String, in state: QueueState) -> Set<String> {
-  Set(
-    state.tickets.filter {
-      $0.isRunning && $0.processes.isEmpty && $0.session == session && $0.id != id
-    }.flatMap(\.resources))
-}
-
-/// The resources a waiting request still has to wait for: those it names, less the ones its own
-/// session already holds through an `acquire`. Without this a session that took a Simulator and
-/// then queues a test run naming it would wait behind itself.
-func stillNeeded(by ticket: Ticket, in state: QueueState) -> [String] {
-  let own = heldByAcquire(ticket.session, except: ticket.id, in: state)
-  return ticket.resources.filter { !own.contains($0) }
-}
-
-/// Whether an earlier waiting request keeps `later` from passing it. It does not when it waits
-/// for a key that `later`'s own session holds: that session has to finish before the earlier
-/// request can run, so making `later` wait too would leave both waiting for each other.
-func blocks(_ earlier: Ticket, _ later: Ticket, in state: QueueState) -> Bool {
-  let own = heldByAcquire(later.session, except: later.id, in: state)
-  return own.isDisjoint(with: stillNeeded(by: earlier, in: state))
-    && !Set(stillNeeded(by: earlier, in: state)).isDisjoint(with: stillNeeded(by: later, in: state))
-}
-
-/// The requests a waiting one is behind: those running on a resource it still needs, then the
-/// waiting ones ahead of it that keep it from passing.
+/// The requests a waiting one is behind: those running on a resource it needs, then, unless it
+/// is nested, the waiting ones ahead of it that need one too.
 func ahead(of ticket: Ticket, in state: QueueState, now: Double) -> [Ticket] {
   let wanted = Set(stillNeeded(by: ticket, in: state))
   let running = state.tickets.filter { $0.isRunning && !wanted.isDisjoint(with: $0.resources) }
+  guard enclosing(ticket, in: state).isEmpty else { return running }
   let earlier = waiting(state, now: now).prefix { $0.id != ticket.id }.filter {
-    blocks($0, ticket, in: state)
+    !wanted.isDisjoint(with: stillNeeded(by: $0, in: state))
   }
   return running + earlier
 }
@@ -443,6 +432,7 @@ struct Options {
   var brief = false
   var force = false
   var apply = false
+  var parent: String?
   var positional = [String]()
   var command = [String]()
 }
@@ -484,6 +474,7 @@ func parse(_ arguments: [String]) throws -> Options {
       options.priority = level
     case "--label", "-l": options.label = oneLine(try value(argument), limit: 80)
     case "--ttl": options.ttl = try duration(argument)
+    case "--in": options.parent = oneLine(try value(argument), limit: 20)
     case "--wait", "--timeout": options.wait = try duration(argument)
     case "--session": options.session = oneLine(try value(argument), limit: 80)
     case "--client": options.client = oneLine(try value(argument), limit: 20)
@@ -512,6 +503,19 @@ func newTicket(
   guard state.tickets.count < maximumTickets else {
     throw Failure(code: 75, message: "the queue already holds \(maximumTickets) requests")
   }
+  if let parent = options.parent {
+    guard let holder = state.tickets.first(where: { $0.id == parent }), holder.isRunning else {
+      throw Failure(
+        code: 69,
+        message: "--in \(parent) names no running request; acquire it first, or run without --in")
+    }
+    guard holder.session == options.session else {
+      throw Failure(
+        code: 77,
+        message:
+          "--in \(parent) belongs to \(who(holder)), not \(options.client):\(options.session)")
+    }
+  }
   state.sequence += 1
   var generator = SystemRandomNumberGenerator()
   let ticket = Ticket(
@@ -519,7 +523,7 @@ func newTicket(
     sequence: state.sequence, resources: options.resources, priority: options.priority,
     label: options.label, session: options.session, client: options.client,
     cwd: FileManager.default.currentDirectoryPath, enqueuedAt: now, grantedAt: nil,
-    heartbeatAt: now, ttl: options.ttl, processes: processes)
+    heartbeatAt: now, ttl: options.ttl, processes: processes, parent: options.parent)
   state.tickets.append(ticket)
   return ticket
 }
@@ -547,6 +551,7 @@ func object(_ ticket: Ticket, in state: QueueState, now: Double) -> [String: Any
     "resources": ticket.resources, "priority": priorityNames[min(3, max(0, ticket.priority))],
     "label": ticket.label, "session": ticket.session, "client": ticket.client, "cwd": ticket.cwd,
     "age_seconds": Int(now - ticket.enqueuedAt), "pids": ticket.processes.map { Int($0.pid) },
+    "parent": ticket.parent ?? NSNull(),
   ]
   if let granted = ticket.grantedAt {
     object["running_seconds"] = Int(now - granted)

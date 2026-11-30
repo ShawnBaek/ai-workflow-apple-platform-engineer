@@ -262,37 +262,65 @@ private struct Queue {
   #expect(try queue.ids("waiting").isEmpty)
 }
 
-@Test func aSessionNeverWaitsBehindItsOwnTicket() throws {
+@Test func aNestedStepNeverWaitsBehindItsOwnTicket() throws {
   let queue = try Queue()
   defer { try? FileManager.default.removeItem(at: queue.home) }
   let device = try queue.acquire(["-r", "simulators", "-r", "simulator:X", "--session", "me"])
-  // Another session's test run names the same three keys a test run always names.
+  // Another session's test run waits for the device, keeping its place on `heavy`, and a build
+  // from a third session waits behind it for `heavy`.
   let other = try queue.acquire([
     "-r", "heavy", "-r", "simulators", "-r", "simulator:X", "--session", "other",
   ])
-  #expect(device.running && !other.running)
-  // The owner's test run names the device it already holds: it waits for nothing it owns, and
-  // the other session, which waits for that device, does not hold it back on `heavy` either.
+  let build = try queue.acquire(["-r", "heavy", "--session", "third"])
+  #expect(device.running && !other.running && !build.running)
+  // The owner's test step inside its device ticket waits for neither: both wait, directly or
+  // through the other, for the ticket the step runs in.
   let nested = try queue.call([
-    "run", "-r", "heavy", "-r", "simulators", "-r", "simulator:X", "--session", "me", "--wait",
-    "30s", "--", "/usr/bin/touch", "ran",
+    "run", "--in", device.id, "-r", "heavy", "-r", "simulators", "-r", "simulator:X",
+    "--session", "me", "--wait", "30s", "--", "/usr/bin/touch", "ran",
   ])
   #expect(nested.exitCode == 0)
   #expect(FileManager.default.fileExists(atPath: queue.home.appendingPathComponent("ran").path))
   #expect(try queue.ids("running") == [device.id])
-  #expect(try queue.ids("waiting") == [other.id])
+  #expect(try queue.ids("waiting") == [other.id, build.id])
+  // Once the owner lets the device go, the others run in their order.
+  #expect(try queue.call(["release", device.id, "--session", "me"]).exitCode == 0)
+  #expect(try queue.ids("running") == [other.id])
+
+  // `--in` takes only a running ticket of the same session.
+  #expect(
+    try queue.call(["acquire", "-r", "heavy", "--in", "q-00000000", "--session", "me"]).exitCode
+      == 69)
+  #expect(
+    try queue.call(["acquire", "-r", "heavy", "--in", other.id, "--session", "me"]).exitCode
+      == 77)
 }
 
-@Test func aSessionsOwnDeviceTakesNoSecondSlot() throws {
+@Test func aNestedStepTakesNoSecondSlot() throws {
   let queue = try Queue()
   defer { try? FileManager.default.removeItem(at: queue.home) }
   #expect(try queue.call(["capacity", "simulators", "2"]).exitCode == 0)
   let device = try queue.acquire(["-r", "simulators", "-r", "simulator:X", "--session", "me"])
-  let nested = try queue.acquire(["-r", "simulators", "-r", "simulator:X", "--session", "me"])
+  let nested = try queue.acquire([
+    "-r", "simulators", "-r", "simulator:X", "--in", device.id, "--session", "me",
+  ])
   #expect(device.running && nested.running)
-  // `me` uses one of the two Simulator slots however many of its requests name its device.
+  // `me` uses one of the two Simulator slots, however many nested steps name its device.
   #expect(try queue.acquire(["-r", "simulators", "-r", "simulator:Y", "--session", "b"]).running)
   #expect(try !queue.acquire(["-r", "simulators", "-r", "simulator:Z", "--session", "c"]).running)
+}
+
+@Test func requestsOfOneSessionTakeTurnsWithoutNesting() throws {
+  let queue = try Queue()
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  // A lead's parallel workers share a session; without `--in` each waits its turn.
+  for keys in [["-r", "heavy"], ["-r", "sketch"], ["-r", "simulators", "-r", "simulator:X"]] {
+    #expect(try queue.acquire(keys + ["--session", "lead"]).running, "\(keys)")
+  }
+  #expect(try !queue.acquire(["-r", "heavy", "--session", "lead"]).running)
+  #expect(try !queue.acquire(["-r", "sketch", "--session", "lead"]).running)
+  #expect(
+    try !queue.acquire(["-r", "simulators", "-r", "simulator:Y", "--session", "lead"]).running)
 }
 
 @Test func commandsOfOneSessionStillTakeTurns() throws {

@@ -39,8 +39,12 @@ Use these when the work is not one command: a Simulator used across several tool
 # q-1a2b3c4d waiting position 2 ... -> do other work, then:
 "$Q" wait q-1a2b3c4d --timeout 10m  # exit 0 once it runs, 75 while it still waits
 "$Q" heartbeat q-1a2b3c4d           # at least once per lease while holding it
+"$Q" run --in q-1a2b3c4d --resource heavy --resource simulators --resource simulator:<UDID> \
+  -- xcodebuild test -scheme MyApp -destination id=<UDID> -parallel-testing-enabled NO
 "$Q" release q-1a2b3c4d             # as soon as the last step ends, on failure too
 ```
+
+A step inside a held ticket passes it with `--in <ticket>`, as the `run` above does. The keys that ticket holds are then free for the step and take no second slot, so the step waits only for what it adds (`heavy` here). It also does not wait behind requests that are still waiting, because one of them may be waiting for the ticket the step runs in. Without `--in`, every request takes its turn, including two requests from one session, such as a lead's parallel workers: one session does not get two builds, two Sketch sessions or two Simulators on one slot. `--in` accepts only a running ticket of the same session.
 
 An `acquire` request has a lease (`--ttl`, 15 minutes by default, at most 24 hours) counted from its last `acquire`, `wait` or `heartbeat`, whether it is waiting or running. Renew it while the work goes on, and set `--ttl` longer than the longest single step, such as one Xcode MCP test call, because a session cannot renew in the middle of a call. A client that does not export `CLAUDE_CODE_SESSION_ID` passes the same `--session <id>` (or sets `APE_QUEUE_SESSION`) on every call, so `release` recognizes the ticket's owner. Record the ticket with the task's other owned items and release it before ending the turn or waiting for the user.
 
@@ -60,7 +64,7 @@ A request names every resource its step needs, and nothing more: a waiting reque
 | `archive:<bundle id>` | Archiving and uploading one app, so build numbers and uploads stay in order | 1 |
 | `coresimulator-registry` | Runtime-wide Simulator work: runtime install, registry repair | 1 |
 
-A test run on a Simulator names three keys: `heavy`, `simulators` and `simulator:<UDID>`. A build for the same device names only `heavy`, because the build does not boot it. A key the session already holds through a running `acquire` counts as free for that session and takes no second slot: after `acquire` on a device, a `run` that names the device again waits only for `heavy`, never behind the session's own ticket or behind another session that waits for that device. A running `run` does not count this way, so two commands of one session, such as a lead's parallel workers, still take turns. Another key of the same shape (`kind` or `kind:value`) works for anything else sessions must not do at once.
+A test run on a Simulator names three keys: `heavy`, `simulators` and `simulator:<UDID>`. A build for the same device names only `heavy`, because the build does not boot it. A step that runs inside a ticket the session already holds names the keys it uses and passes `--in <ticket>` ([several steps](#several-steps-acquire-wait-heartbeat-release)). Another key of the same shape (`kind` or `kind:value`) works for anything else sessions must not do at once.
 
 ## Choose the priority
 
