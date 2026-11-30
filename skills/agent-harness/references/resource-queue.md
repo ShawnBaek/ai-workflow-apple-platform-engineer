@@ -60,7 +60,7 @@ A request names every resource its step needs, and nothing more: a waiting reque
 | `archive:<bundle id>` | Archiving and uploading one app, so build numbers and uploads stay in order | 1 |
 | `coresimulator-registry` | Runtime-wide Simulator work: runtime install, registry repair | 1 |
 
-A test run on a Simulator names three keys: `heavy`, `simulators` and `simulator:<UDID>`. A build for the same device names only `heavy`, because the build does not boot it. A key the session already holds in a running request counts as free for that session: after `acquire` on a device, a `run` that names the device again waits only for `heavy`, never behind the session's own ticket. Another key of the same shape (`kind` or `kind:value`) works for anything else sessions must not do at once.
+A test run on a Simulator names three keys: `heavy`, `simulators` and `simulator:<UDID>`. A build for the same device names only `heavy`, because the build does not boot it. A key the session already holds through a running `acquire` counts as free for that session and takes no second slot: after `acquire` on a device, a `run` that names the device again waits only for `heavy`, never behind the session's own ticket or behind another session that waits for that device. A running `run` does not count this way, so two commands of one session, such as a lead's parallel workers, still take turns. Another key of the same shape (`kind` or `kind:value`) works for anything else sessions must not do at once.
 
 ## Choose the priority
 

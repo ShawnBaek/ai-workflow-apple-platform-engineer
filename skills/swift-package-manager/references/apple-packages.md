@@ -64,7 +64,7 @@ The package has no stable sorted set or sorted dictionary. For ordered lookup us
 | A continuation queue so a producer cannot outrun its consumer | `AsyncChannel`, `AsyncThrowingChannel` | `send` suspends until the value is consumed. `AsyncStream`'s `yield` never waits. |
 | A ring buffer with a drop rule | `buffer(policy:)` | Choose whether the producer waits or which values are dropped. |
 
-Check the pinned version before using its rate-limiting operator: throttling has shipped under an underscored name (`_throttle`), which marks an API that may still change.
+Check the pinned version's source before using its rate-limiting operator: throttling has shipped under an underscored name (`_throttle`) in some releases and under `throttle(for:clock:reducing:)` in the current README, so use whichever that version exposes publicly.
 
 ## Other Apple packages
 
@@ -78,7 +78,7 @@ Read from each package's repository on 2026-11-30. Pin by the project's version 
 | --- | --- | --- | --- |
 | [swift-collections](https://github.com/apple/swift-collections) | 1.7.6 (2026-11-10) | The manifest declares no minimum OS. Each release needs a minimum Swift toolchain, listed in the README's table; the newest manifests need a recent one, so check the table against the project's Xcode before pinning. | Its pull-request checks build with the Swift SDK for Android. |
 | [swift-algorithms](https://github.com/apple/swift-algorithms) | 1.2.1 (2025-02-10) | Swift tools 5.7; no minimum OS declared. Depends on swift-numerics. | Its pull-request checks build with the Swift SDK for Android. |
-| [swift-async-algorithms](https://github.com/apple/swift-async-algorithms) | 1.1.7 (2026-09-30) | Swift tools 6.2, with older manifests for 5.7 and 5.8; availability follows Swift concurrency on each OS. | Its manifest carries Android platform conditions. |
+| [swift-async-algorithms](https://github.com/apple/swift-async-algorithms) | 1.1.7 (2026-09-30) | Swift tools 6.2, with older manifests for 5.7 and 5.8; availability follows Swift concurrency on each OS. | Its manifest names Android only in two test targets' conditions; build the library for Android before relying on it there. |
 
 For an app that also targets Android through [Skip](../../apple-platform-engineer/references/android-with-skip.md): a native (Skip Fuse) module takes source packages, so these three can be used there once a build for Android confirms it. A transpiled (Skip Lite) module can only depend on packages that carry Skip's own configuration, so these are not available in one; keep code that uses them in a native module. Confirm with `skip android build` on the module rather than assuming.
 

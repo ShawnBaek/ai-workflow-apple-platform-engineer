@@ -266,19 +266,63 @@ private struct Queue {
   let queue = try Queue()
   defer { try? FileManager.default.removeItem(at: queue.home) }
   let device = try queue.acquire(["-r", "simulators", "-r", "simulator:X", "--session", "me"])
-  let other = try queue.acquire(["-r", "simulators", "-r", "simulator:X", "--session", "other"])
+  // Another session's test run names the same three keys a test run always names.
+  let other = try queue.acquire([
+    "-r", "heavy", "-r", "simulators", "-r", "simulator:X", "--session", "other",
+  ])
   #expect(device.running && !other.running)
   // The owner's test run names the device it already holds: it waits for nothing it owns, and
-  // the other session's place in line for the device does not hold it back either.
+  // the other session, which waits for that device, does not hold it back on `heavy` either.
   let nested = try queue.call([
     "run", "-r", "heavy", "-r", "simulators", "-r", "simulator:X", "--session", "me", "--wait",
     "30s", "--", "/usr/bin/touch", "ran",
   ])
   #expect(nested.exitCode == 0)
   #expect(FileManager.default.fileExists(atPath: queue.home.appendingPathComponent("ran").path))
-  // Another session's request for the same device still waits.
   #expect(try queue.ids("running") == [device.id])
   #expect(try queue.ids("waiting") == [other.id])
+}
+
+@Test func aSessionsOwnDeviceTakesNoSecondSlot() throws {
+  let queue = try Queue()
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  #expect(try queue.call(["capacity", "simulators", "2"]).exitCode == 0)
+  let device = try queue.acquire(["-r", "simulators", "-r", "simulator:X", "--session", "me"])
+  let nested = try queue.acquire(["-r", "simulators", "-r", "simulator:X", "--session", "me"])
+  #expect(device.running && nested.running)
+  // `me` uses one of the two Simulator slots however many of its requests name its device.
+  #expect(try queue.acquire(["-r", "simulators", "-r", "simulator:Y", "--session", "b"]).running)
+  #expect(try !queue.acquire(["-r", "simulators", "-r", "simulator:Z", "--session", "c"]).running)
+}
+
+@Test func commandsOfOneSessionStillTakeTurns() throws {
+  let queue = try Queue()
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let log = queue.home.appendingPathComponent("log")
+  let gate = queue.home.appendingPathComponent("go")
+  func script(_ name: String) -> String {
+    "echo \(name)-start >> '\(log.path)'; while [ ! -f '\(gate.path)' ]; do sleep 0.1; done; "
+      + "echo \(name)-end >> '\(log.path)'"
+  }
+  // Both commands come from one session, as a lead's parallel workers do.
+  let first = try queue.start([
+    "-r", "heavy", "-r", "simulators", "-r", "simulator:X", "--session", "same", "--",
+    "/bin/sh", "-c", script("first"),
+  ])
+  defer { first.terminate() }
+  try queue.eventually { try queue.ids("running").count == 1 }
+  let second = try queue.start([
+    "-r", "heavy", "-r", "simulators", "-r", "simulator:X", "--session", "same", "--",
+    "/bin/sh", "-c", script("second"),
+  ])
+  defer { second.terminate() }
+  try queue.eventually { try queue.ids("waiting").count == 1 }
+  #expect(try queue.ids("running").count == 1)
+  try Data().write(to: gate)
+  first.waitUntilExit()
+  second.waitUntilExit()
+  let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map(String.init)
+  #expect(lines == ["first-start", "first-end", "second-start", "second-end"])
 }
 
 @Test func anUnreadableOrCorruptStateIsAnErrorNotAnEmptyQueue() throws {
@@ -357,10 +401,16 @@ private func decision(_ command: String, session: String, queue: Queue) throws -
       "Q='\(queueScript.path)'; \"$Q\" run -r simulator:X -- xcodebuild test", session: "me",
       queue: queue
     ).decision == "deny")
+  #expect(
+    try decision(
+      "Q='\(queueScript.path)'; sh \"$Q\" run -r simulator:X -- swift test", session: "me",
+      queue: queue
+    ).decision == "deny")
   for command in [
     "\(wrapper) run --resource heavy --label mine -- xcodebuild -scheme App build",
     "\(wrapper) run -r heavy -r simulator:X -- xcodebuild test",
     "Q='\(queueScript.path)'; \"$Q\" run -r heavy -- xcodebuild -scheme App build",
+    "Q='\(queueScript.path)'; sh \"$Q\" run -r heavy -- xcodebuild -scheme App build",
     "xcodebuild -version", "\(wrapper) status", "git commit -m 'xcodebuild flags'",
   ] {
     #expect(try decision(command, session: "me", queue: queue).decision != "deny", "\(command)")

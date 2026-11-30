@@ -21,8 +21,9 @@ import Foundation
 // changed only while holding an exclusive `flock` on the file beside it. A request names one or
 // more resource keys and is granted when each key has a free slot (one per key unless `capacity`
 // says otherwise) and no request ahead of it wants any of the same keys. A key the same session
-// already holds in a running request counts as free for that session, so a session never waits
-// behind itself. Requests are ordered by
+// already holds through a running `acquire` request counts as free for that session, so a
+// session never waits behind its own device ticket; two `run` commands of one session still
+// take turns. Requests are ordered by
 // priority (`urgent`, `high`, `normal`, `low`), then by arrival; a `normal` or `low` request
 // rises one level for every `APE_QUEUE_AGING_SECONDS` (900) it waits, up to `high`, so it cannot
 // starve.
@@ -270,45 +271,81 @@ func capacity(of resource: String, in state: QueueState) -> Int {
 }
 
 /// Grants every waiting request whose resources all have a free slot, in order. A request that
-/// must keep waiting holds its place on each resource it names, so a later one cannot pass it.
+/// must keep waiting holds its place on each resource it still needs, so a later one cannot pass
+/// it, except a later one from the session it is waiting for (see `blocks`).
 func grant(_ state: inout QueueState, now: Double) {
-  var inUse = [String: Int]()
-  for ticket in state.tickets where ticket.isRunning {
-    for resource in ticket.resources { inUse[resource, default: 0] += 1 }
-  }
-  var held = Set<String>()
+  var inUse = slotsInUse(state)
+  var stillWaiting = [Ticket]()
   for ticket in waiting(state, now: now) {
     let needed = stillNeeded(by: ticket, in: state)
+    let held = Set(
+      stillWaiting.filter { blocks($0, ticket, in: state) }
+        .flatMap { stillNeeded(by: $0, in: state) })
     let free = needed.allSatisfy {
       !held.contains($0) && inUse[$0, default: 0] < capacity(of: $0, in: state)
     }
     guard free, let index = state.tickets.firstIndex(where: { $0.id == ticket.id }) else {
-      held.formUnion(needed)
+      stillWaiting.append(ticket)
       continue
     }
     state.tickets[index].grantedAt = now
-    for resource in ticket.resources { inUse[resource, default: 0] += 1 }
+    // Keys the session already holds take no second slot.
+    for resource in needed { inUse[resource, default: 0] += 1 }
   }
 }
 
+/// The slots each key has in use. A session's key counts once, however many of its running
+/// requests name it: a `run` under the session's own `acquire` of a device takes no second slot.
+func slotsInUse(_ state: QueueState) -> [String: Int] {
+  var inUse = [String: Int]()
+  var counted = Set<[String]>()
+  let running = state.tickets.filter(\.isRunning)
+  for ticket in running where ticket.processes.isEmpty {
+    for resource in ticket.resources where counted.insert([ticket.session, resource]).inserted {
+      inUse[resource, default: 0] += 1
+    }
+  }
+  for ticket in running where !ticket.processes.isEmpty {
+    for resource in ticket.resources where !counted.contains([ticket.session, resource]) {
+      inUse[resource, default: 0] += 1
+    }
+  }
+  return inUse
+}
+
+/// The keys a session holds through its running `acquire` requests (other than `except`). A
+/// running `run` request does not count: two commands of one session still take turns.
+func heldByAcquire(_ session: String, except id: String, in state: QueueState) -> Set<String> {
+  Set(
+    state.tickets.filter {
+      $0.isRunning && $0.processes.isEmpty && $0.session == session && $0.id != id
+    }.flatMap(\.resources))
+}
+
 /// The resources a waiting request still has to wait for: those it names, less the ones its own
-/// session already holds in a running request. Without this a session that holds a Simulator and
+/// session already holds through an `acquire`. Without this a session that took a Simulator and
 /// then queues a test run naming it would wait behind itself.
 func stillNeeded(by ticket: Ticket, in state: QueueState) -> [String] {
-  let own = Set(
-    state.tickets.filter { $0.isRunning && $0.session == ticket.session && $0.id != ticket.id }
-      .flatMap(\.resources))
+  let own = heldByAcquire(ticket.session, except: ticket.id, in: state)
   return ticket.resources.filter { !own.contains($0) }
 }
 
-/// The requests a waiting one is behind: those running on a resource it names, then the waiting
-/// ones ahead of it that name one too.
+/// Whether an earlier waiting request keeps `later` from passing it. It does not when it waits
+/// for a key that `later`'s own session holds: that session has to finish before the earlier
+/// request can run, so making `later` wait too would leave both waiting for each other.
+func blocks(_ earlier: Ticket, _ later: Ticket, in state: QueueState) -> Bool {
+  let own = heldByAcquire(later.session, except: later.id, in: state)
+  return own.isDisjoint(with: stillNeeded(by: earlier, in: state))
+    && !Set(stillNeeded(by: earlier, in: state)).isDisjoint(with: stillNeeded(by: later, in: state))
+}
+
+/// The requests a waiting one is behind: those running on a resource it still needs, then the
+/// waiting ones ahead of it that keep it from passing.
 func ahead(of ticket: Ticket, in state: QueueState, now: Double) -> [Ticket] {
   let wanted = Set(stillNeeded(by: ticket, in: state))
   let running = state.tickets.filter { $0.isRunning && !wanted.isDisjoint(with: $0.resources) }
-  let order = waiting(state, now: now)
-  let earlier = order.prefix { $0.id != ticket.id }.filter {
-    !wanted.isDisjoint(with: $0.resources)
+  let earlier = waiting(state, now: now).prefix { $0.id != ticket.id }.filter {
+    blocks($0, ticket, in: state)
   }
   return running + earlier
 }
