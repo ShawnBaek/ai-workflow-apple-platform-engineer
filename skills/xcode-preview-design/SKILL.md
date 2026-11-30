@@ -49,7 +49,11 @@ Design the real presentation before adding new domain/network/persistence logic.
 1. Freeze one reviewer question and the observable states it needs. Use a
    minimum-sufficient preview matrix, not every theoretical combination.
 2. If production view code must change, give the bounded view-layer draft to
-   `apple-platform-ui`, then resume here with the resulting implementation.
+   `apple-platform-ui`, then resume here with the resulting implementation. A
+   row, control or state view that more than one screen shows is designed and
+   previewed once, in the project's
+   [design-system package](../apple-platform-ui/references/design-system-package.md),
+   and the screen's preview composes it.
 3. Separate rendering from side effects. Inject a protocol, closure, or value
    fixture at the existing architectural seam; do not redesign production
    layers only for Preview convenience.

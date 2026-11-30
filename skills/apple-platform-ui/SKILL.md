@@ -90,6 +90,7 @@ If the developer is already in a build-tweak-build spiral, compare observed beha
 Apply these while writing, then confirm them in self-review:
 
 - **Reuse first.** Search the project for an existing component, design-system view, style, cell or modifier that does the job, and extend it rather than creating a near-duplicate.
+- **Build what repeats once.** A row, cell, card, control or state view that a second screen needs goes in the project's design-system package, and both screens compose it; tokens replace literal colors, sizes and spacing. A screen that exists once stays in its feature. See [design-system package](references/design-system-package.md) for what belongs there and how a component is shaped.
 - **Keep the construction path.** A storyboard/XIB screen gets its new views, constraints and connections in Interface Builder, not a programmatic layer bolted on; see [storyboards and hybrid UI](references/storyboards-and-hybrid.md).
 - **Adapt to every supported device.** Use Auto Layout or SwiftUI layout with safe areas, size classes and Dynamic Type; no hard-coded device frames or screen-size checks.
 - **Preview screens with fixtures.** Give each screen-level view a `#Preview` (or the project's preview mechanism) fed by deterministic fixtures or mock data ([xcode-preview-design](../xcode-preview-design/SKILL.md)). Storyboard scenes, and screens where a faithful `#Preview` is impractical with the selected toolchain or deployment target, follow the [preview fallback](references/storyboards-and-hybrid.md#preview-and-verify-the-real-construction-path) rather than converting the screen or raising deployment requirements. When it fails to render, read the preview diagnostics and fix the cause.
@@ -227,6 +228,8 @@ struct RootView: View {
 ```
 
 `NavigationSplitView` collapses to a stack on iPhone automatically — you do not need an `if iPad` branch.
+
+A platform condition like this one belongs in the platform's shell, not in shared content views: the supported platforms come from the project's targets, the list and detail views are shared, and each platform's target wraps them. [Multi-platform structure](../apple-platform-engineer/references/multi-platform.md) says what is shared and how to gate the rest.
 
 ### Empty / loading / error states — use system primitives
 
