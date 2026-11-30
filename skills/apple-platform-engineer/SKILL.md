@@ -71,7 +71,10 @@ gives the order and each client's behavior.
   ([local packages](../swift-package-manager/references/local-packages.md)).
   Rows, controls and other views that repeat across screens come from the
   project's [design-system package](../apple-platform-ui/references/design-system-package.md);
-  a screen that exists once is still composed from its tokens.
+  a screen that exists once is still composed from its tokens. A data
+  structure or sequence algorithm comes from
+  [Apple's packages](../swift-package-manager/references/apple-packages.md)
+  before it is hand-written, and from the standard library before either.
 - Builds, test runs, Simulator use and other shared host resources take their
   turn in the [resource queue](../agent-harness/references/resource-queue.md).
   Simulators are pooled devices under their default names, used by one
@@ -111,6 +114,7 @@ gives the order and each client's behavior.
 | report, investigate or fix a problem in this skill collection | `skill-maintenance` |
 | app icon | `icon-composer` |
 | Swift package resolution/cache; shared code in a local package | `swift-package-manager` ([local packages](../swift-package-manager/references/local-packages.md)) |
+| a queue, heap, ordered collection, sequence or async-sequence algorithm from swift-collections, swift-algorithms or swift-async-algorithms | `swift-package-manager` ([Apple's packages](../swift-package-manager/references/apple-packages.md)) |
 | reusable components, tokens and a design-system package | `apple-platform-ui` ([design-system package](../apple-platform-ui/references/design-system-package.md)) |
 | an app on several Apple platforms: what is shared, target layout, platform gating | [multi-platform structure](references/multi-platform.md), then the specialists it names |
 | Android beside the Apple app, through Skip and the Swift SDK for Android | [Android with Skip](references/android-with-skip.md) |

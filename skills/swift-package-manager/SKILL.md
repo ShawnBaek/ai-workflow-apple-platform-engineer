@@ -36,6 +36,10 @@ Read [resolution and CI policy](references/resolution-and-ci.md) for lockfile, f
 
 Logic is written once: a second use in one target shares the code, and code a second build target needs moves into a local Swift package in the repository. [Local packages](references/local-packages.md) has the decision table, the layering and dependency direction, the manifest, how the package joins the Xcode project, how to move existing code and what stays out. Shared views follow the [design-system package](../apple-platform-ui/references/design-system-package.md), and an app on several platforms follows [multi-platform structure](../apple-platform-engineer/references/multi-platform.md). Adding a package or linking a product edits the project, so it passes `xcode-project-workflow` first.
 
+## Reach for Apple's packages before hand-writing
+
+Before hand-writing a queue, heap, ordered set, binary search, chunking or windowing helper, debounce or batching timer, check [Apple's packages](references/apple-packages.md): swift-collections, swift-algorithms and swift-async-algorithms provide them, tested. The reference says when each earns its place, when the standard library is enough, what each costs, which versions and platforms (Android included) were checked, and shows a real before and after. Adding one is still a dependency change under the rules above.
+
 ## Evidence and handoff
 
 Record the manifest/lockfile inputs, toolchain, command and destination, whether resolution was reused or changed, and the first actionable failure. Redact repository URLs or logs that contain credentials. Keep any cache cleanup scoped, approved, and recoverable where possible.

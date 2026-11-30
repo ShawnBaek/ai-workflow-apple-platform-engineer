@@ -2,7 +2,7 @@
 
 Use this when an app built for Apple platforms should also run on Android. The route is [Skip](https://skip.dev/docs/) on top of the official [Swift SDK for Android](https://www.swift.org/documentation/articles/swift-sdk-for-android-getting-started.html), with Swift packages that build for Android. This reference gives the structure, the gating, the build and test steps and the limits.
 
-Versions, commands and limits below were read from the linked pages on 2026-11-30 (Skip 1.9.23, Swift 6.4.3, Android NDK r30). Both projects move quickly: read the linked page again before relying on a version, a flag or a limit, and prefer `skip --help` and `skip checkup` over this text when they differ. Supporting Android is a platform strategy decision: record it as an [ADR](../../agent-harness/references/architecture-decisions.md), and get approval before installing Skip, a second Swift toolchain, the Android SDK or an emulator on the user's Mac.
+Versions, commands and limits below were read from the linked pages on 2026-11-30 ([Skip 1.9.23](https://github.com/skiptools/skip/releases), Swift 6.4.3, Android NDK r30). Both projects move quickly: read the linked page again before relying on a version, a flag or a limit, and prefer `skip --help` and `skip checkup` over this text when they differ. Supporting Android is a platform strategy decision: record it as an [ADR](../../agent-harness/references/architecture-decisions.md), and get approval before installing Skip, a second Swift toolchain, the Android SDK or an emulator on the user's Mac.
 
 ## Choose the route
 
@@ -55,14 +55,14 @@ Android/                 the Gradle project: settings.gradle.kts, app/, AndroidM
 
 Building the app scheme in Xcode also runs the Gradle build and installs on the one running emulator or device; the `SKIP_ACTION` build setting (`launch`, `build` or `none`) controls that. A framework package has no `Darwin` or `Android` folder: Xcode builds its Apple side, and its Android side is built when its tests run or it is exported.
 
-Add dependencies by editing `Package.swift`, not through Xcode's package dialog. A native module takes source dependencies only, no binary targets. A transpiled module can only depend on packages that carry their own `Skip/skip.yml`; any other dependency is left out of the Android build. Check that a package builds for Android before adopting it, for example with the [Swift Package Index Android filter](https://swiftpackageindex.com/search?query=platform%3Aios%2Candroid).
+Add dependencies by editing `Package.swift`, not through Xcode's package dialog. A native module takes source dependencies only, no binary targets. A transpiled module can only depend on packages that carry their own `Skip/skip.yml`; any other dependency is left out of the Android build. [Apple's packages](../../swift-package-manager/references/apple-packages.md#versions-and-platforms) (swift-collections, swift-algorithms, swift-async-algorithms) are source packages, so they belong in native modules. Check that a package builds for Android before adopting it, for example with the [Swift Package Index Android filter](https://swiftpackageindex.com/search?query=platform%3Aios%2Candroid).
 
 ## Set up
 
 With approval for each install:
 
 ```sh
-brew install skip                 # Skip's CLI; Homebrew pulls in Gradle, a JDK and swiftly
+brew install skip                 # Skip's CLI and the dependencies its formula declares
 skip checkup --native             # verifies Xcode, the Swift Android SDK, Gradle and the emulator
 skip android sdk install          # the matching open-source toolchain, Swift SDK for Android and NDK
 skip android emulator create      # then: skip android emulator launch
@@ -90,7 +90,7 @@ skip init --native-model my-lib MyModule        # a shared framework
 | `#if !SKIP_BRIDGE` | Not used | Wraps the code of a transpiled module that has bridging on |
 | `#if canImport(Darwin)`, `canImport(Android)`, `canImport(FoundationNetworking)` | Ordinary Swift, for framework differences | Ordinary Swift |
 
-Transpiled tests run under Robolectric, where `os(Android)` is false; use `#if os(Android) || ROBOLECTRIC` there. In `Package.swift`, limit an Apple-only dependency with `condition: .when(platforms: [.iOS, .macOS])` and an Android-only one with `.when(platforms: [.android])`. `@available(Android 33, *)` gates an Android API level. The preference order in [multi-platform structure](multi-platform.md#gate-platform-only-code) still holds: a platform-only module first, a condition at a seam second.
+Transpiled tests run under Robolectric, where `os(Android)` is false; use `#if os(Android) || ROBOLECTRIC` there. In `Package.swift`, limit an Apple-only dependency with `condition: .when(platforms: [.iOS, .macOS])` and an Android-only one with `.when(platforms: [.android])`. The preference order in [multi-platform structure](multi-platform.md#gate-platform-only-code) still holds: a platform-only module first, a condition at a seam second.
 
 ## Build and test
 

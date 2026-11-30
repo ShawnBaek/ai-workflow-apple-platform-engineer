@@ -4,7 +4,7 @@ Write a piece of logic once. When a second place needs it, both places use the s
 
 ## Decide where the code goes
 
-Search before writing: the type, function or formatter the change needs may exist under another name (search the symbol, the string literals it would contain, and the packages' public API).
+Search before writing: the type, function or formatter the change needs may exist under another name (search the symbol, the string literals it would contain, and the packages' public API). A data structure or sequence algorithm may already exist in [Apple's packages](apple-packages.md).
 
 | The logic is needed | Do this |
 | --- | --- |
