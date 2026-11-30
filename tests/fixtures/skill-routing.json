@@ -2,6 +2,29 @@
   "purpose": "Deterministic text contracts for instruction defects that repository linting cannot see. Each case records a defect that actually shipped, so removing the fix fails CI. These check the cross-references and qualifiers a correct routing decision depends on; they do not run a model and do not prove an agent routes correctly.",
   "capabilityRouting": [
     {
+      "id": "shared-code-local-package",
+      "capability": "Logic or views that a second build target or screen needs are shared through a local Swift package instead of being copied.",
+      "request": "The watch app needs the same due-date formatting the iPhone app has. Add it to the watch target.",
+      "owner": "swift-package-manager",
+      "referencedFrom": [
+        "apple-platform-engineer",
+        "apple-platform-ui",
+        "code-review"
+      ],
+      "why": "Owner request after sessions wrote one implementation per platform: the lead, the UI skill and the review checklist must each reach the local-package rule, so dropping one link fails here."
+    },
+    {
+      "id": "host-resource-queue",
+      "capability": "Sessions on one Mac take builds, test runs, Simulators and other shared resources in turn through the host's priority queue.",
+      "request": "Three other sessions are building. Run this project's UI tests on the iPhone Simulator when it is free.",
+      "owner": "agent-harness",
+      "referencedFrom": [
+        "apple-platform-engineer",
+        "xcodebuild"
+      ],
+      "why": "Owner report: about 22 sessions built and booted Simulators at once and the host reached load 90 to 330 on 8 cores. The lead and the build skill must both route to the resource queue."
+    },
+    {
       "id": "figma-node-parity",
       "capability": "Node-specific Figma pixel and text parity, and snapshot tests whose contract is a Figma frame.",
       "request": "Compare this SwiftUI screen with Figma node 350-23232 and give me an aligned overlay, a pixel diff and a repeatable report.",
@@ -258,6 +281,7 @@
         "open-xcode-handoff",
         "release-qa-handoff",
         "screenshot",
+        "session-handoff",
         "sketch-design-from-codebase",
         "skill-maintenance",
         "storekit-sandbox-testing",

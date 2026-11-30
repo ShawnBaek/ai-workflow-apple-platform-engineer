@@ -187,8 +187,8 @@ The health check must not:
 
 When a repair is required, report the exact failed layer and route to its owner:
 `xcode-project-workflow`, `xcodebuild`, `git-workflow`, `github-projects`,
-`app-store-connect`, `swift-package-manager`, `xcode-storage`, or
-`icon-composer`. Repair remains a separately authorized action.
+`app-store-connect`, `swift-package-manager`, `xcode-storage`,
+`core-simulator-health`, or `icon-composer`. Repair remains a separately authorized action.
 
 For 1Password development ENV setup, repair, secret migration, or local mounts,
 route to [`onepassword-environments`](../onepassword-environments/SKILL.md).

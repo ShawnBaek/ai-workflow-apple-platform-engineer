@@ -256,6 +256,7 @@ that `mode` and `selected_writer` name. The steps follow
 | Custom model deployment and inference | `apple-model-integration` |
 | System actions and entities | `app-intents` |
 | Build, run, Simulator, debugger | `xcodebuild` |
+| Whose turn it is on builds, test runs, Simulators and other shared host resources | [resource queue](references/resource-queue.md) |
 | App marketing/build versions | `app-versioning` |
 | Xcode/Simulator disk audit | `xcode-storage` |
 | Core Data, SwiftData, CloudKit | `apple-data` / `core-data` |

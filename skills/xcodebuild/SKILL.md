@@ -26,6 +26,17 @@ requires exclusive ownership, established by the
 [standalone ownership check](../agent-harness/references/project-customization.md#standalone-ownership-check),
 and must not bypass an active coordinator.
 
+Take the host's turn before a build, test run, archive or Simulator use:
+`resource-queue.sh run --resource heavy --label '<what>' -- <command>`, adding
+`--resource simulators --resource simulator:<UDID>` when the command uses a
+device. The [resource queue](../agent-harness/references/resource-queue.md)
+shows who runs and who waits, and how many builds and Simulators this Mac
+carries at once. A command started in the background also needs a deadline
+([host resources](../agent-harness/references/host-resources.md)). In Claude
+Code the plugin denies heavy background work without the deadline wrapper, and
+an unqueued build or test while another session holds or waits for the heavy
+slot.
+
 1. Complete `xcode-project-workflow` and work from its exact root/container.
 2. Verify logged-in host execution before any Xcode or Simulator call. Never run
    a sandbox probe.
@@ -89,26 +100,37 @@ and x86_64); use it only when no compatible Simulator exists.
    `xcrun simctl get_app_container <UDID> <bundle-id>` prints its path). Ask
    first when it is installed or its state is unknown: the install replaces
    that app and can migrate its data.
-3. A device this task creates is task-owned. Name it
-   `agent-<task-id> <device type>`, create it with an explicit type and runtime
-   (`xcrun simctl create '<name>' <device-type-id> <runtime-id>`) under a new
-   registry admission, record its UDID, then release that admission and
-   acquire the device lease for the new UDID before booting it. At the end
-   shut it down and run `xcrun simctl delete <UDID>` before releasing its
-   lease. When the user asks to keep it, rename it instead with
-   `xcrun simctl rename <UDID> '<user-approved name>'` to a name without the
-   `agent-` prefix; it is then an ordinary existing device that later tasks
-   reuse under choices 3 and 4. A device still named `agent-<task-id>` belongs
-   to that task even while it is shut down. For watchOS, reuse an existing
-   pair (`xcrun simctl list pairs`) first. Lease a pair's watch and phone as
-   one resource, but apply ownership per device: only a device this task
-   created follows these naming, recording, keep and deletion rules; a
-   pre-existing watch or phone keeps its name, is shut down only if this task
-   booted it, and is never deleted (step 6). When this task pairs two devices
-   under that lease with `xcrun simctl pair <watch UDID> <phone UDID>`, record
-   the new pair UUID from `xcrun simctl list pairs`. Unless the user keeps
-   the pair, run `xcrun simctl unpair <pair UUID>` at the end, before
-   deleting any task-created device or releasing the lease.
+3. Simulators are a shared pool that sessions take turns on, not a device per
+   task. Hold the device's [resource queue](../agent-harness/references/resource-queue.md)
+   ticket (`simulators` and `simulator:<UDID>`; in a guarded run also its
+   lease) from the first boot or install to the last step, run each build or
+   test step inside it with `run --in <ticket>`, then release it.
+   How many devices the pool holds follows
+   [the host's size](../agent-harness/references/resource-queue.md#size-the-host-and-the-simulator-pool):
+   one per device type on a small Mac, with sessions queuing for it, and a
+   second of a type only where the host has slack and the user approves.
+   A device this task creates under choice 5 joins the pool. Give it the name
+   Xcode gives a new device of that type, which is the device type's own name
+   (`xcrun simctl create 'iPhone 17 Pro' <device-type-id> <runtime-id>`), never
+   a task, agent or project name. Create it with an explicit type and runtime
+   under a new registry admission, record its UDID, then release that
+   admission and take the device's ticket before booting it. It stays after
+   the task for later sessions to reuse under choices 3 and 4; do not delete
+   it at the end. Default names repeat across runtimes, which is why step 4
+   addresses every device by UDID.
+   The one temporary device is for an approved destructive diagnostic or a
+   test that must erase data: create it the same way, record its UDID, and at
+   the end shut it down and run `xcrun simctl delete <UDID>` before releasing
+   its ticket. A device an earlier release named `agent-<task-id>` is an
+   ordinary pool device once no session holds its ticket; report it, and leave
+   renaming or deleting it to the user. For watchOS, reuse an existing pair
+   (`xcrun simctl list pairs`) first, and queue for the watch and the phone
+   as one request. A pre-existing watch or phone keeps its name, is shut down
+   only if this task booted it, and is never deleted (step 6). When this task
+   pairs two devices with `xcrun simctl pair <watch UDID> <phone UDID>`,
+   record the new pair UUID from `xcrun simctl list pairs`; unless the user
+   keeps the pair, run `xcrun simctl unpair <pair UUID>` at the end, before
+   deleting a temporary device or releasing the ticket.
    Never create or clone a device per agent, subagent, run, locale or retry.
 4. Pass that UDID everywhere: `-destination id=<UDID>`, every device-targeting
    `simctl` command, and the `deviceIdentifier` of
@@ -138,20 +160,21 @@ and x86_64); use it only when no compatible Simulator exists.
    or unpair a pair, that this task did not create, including user-named
    devices and devices whose runtime is unavailable. Never run
    `simctl erase all`, `simctl delete unavailable` or `simctl delete all`.
-7. When another task or agent holds the chosen device, share it only through
-   the coordinator lease and the one UI-session owner rule, or queue. Do not
-   create a second device to avoid waiting unless the user allows it.
+7. When another session holds the chosen device, wait for it in the resource
+   queue; in a guarded run, share it only through the coordinator lease and
+   the one UI-session owner rule. Do not create a second device to avoid
+   waiting unless the host's Simulator slots leave room and the user allows it.
 8. At the end, after releasing this task's device leases, repeat both step 1
    inventory commands under a new registry admission and diff each set against
-   its own baseline by UDID. Report as leftovers the task-created devices that
-   step 3 did not delete and the user did not keep, and the clones that
+   its own baseline by UDID. Report as leftovers the temporary devices that
+   step 3 did not delete, and the clones that
    appeared while this task ran tests. The user's own Xcode test runs also
    create clones, so say when a clone's owner is uncertain and do not delete
    it here. Delete a leftover this task created by exact UDID only with
    approval, after releasing that admission, under a device lease for that
    UDID and while no test run uses it; a clone needs
    `xcrun simctl --set testing delete <UDID>`. Report baseline clones and
-   baseline `agent-` devices whose task holds no live lease as pre-existing,
+   baseline `agent-` devices that no session holds as pre-existing,
    not as this task's leftovers. Route them, uncertain-owner clones, orphan
    `~/Library/Developer/XCTestDevices` directories (which `simctl list`
    omits) and broader cleanup to `xcode-storage`.
@@ -161,7 +184,7 @@ Xcode Previews boots its own devices in a separate set
 `simctl list` never shows; they count toward the host's Simulator load. In
 Claude Code, the plugin's session status hook asks the user before
 `simctl create` or `clone` (naming same-type devices to reuse), any
-`simctl delete` or `erase` (including step 3's deletion of this task's own
+`simctl delete` or `erase` (including step 3's deletion of a temporary
 device), and `simctl shutdown all`; before a boot once the booted devices of
 both sets reach the budget (`APE_SIMULATOR_BUDGET`, default 2); and before a
 test run, app run or device session above it.

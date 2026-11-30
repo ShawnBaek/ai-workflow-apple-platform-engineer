@@ -66,6 +66,19 @@ gives the order and each client's behavior.
 - Preserve an explicit model choice. Otherwise choose model and effort with the
   [shared model policy](../agent-harness/references/cost-and-usage.md), which
   sizes them to the work rather than to the lead or reviewer role.
+- Logic is written once. A second use shares the code, and code a second
+  build target needs lives in a local Swift package
+  ([local packages](../swift-package-manager/references/local-packages.md)).
+  Rows, controls and other views that repeat across screens come from the
+  project's [design-system package](../apple-platform-ui/references/design-system-package.md);
+  a screen that exists once is still composed from its tokens. A data
+  structure or sequence algorithm comes from
+  [Apple's packages](../swift-package-manager/references/apple-packages.md)
+  before it is hand-written, and from the standard library before either.
+- Builds, test runs, Simulator use and other shared host resources take their
+  turn in the [resource queue](../agent-harness/references/resource-queue.md).
+  Simulators are pooled devices under their default names, used by one
+  session at a time and released, not created per task.
 - For cross-layer features, the repository writer owns final integration across
   UI, package, persistence, and navigation boundaries. Specialists advise or
   change their layer; none may declare the feature complete from an isolated
@@ -100,7 +113,12 @@ gives the order and each client's behavior.
 | independent review, review comments and author response | `code-review` |
 | report, investigate or fix a problem in this skill collection | `skill-maintenance` |
 | app icon | `icon-composer` |
-| Swift package resolution/cache | `swift-package-manager` |
+| Swift package resolution/cache; shared code in a local package | `swift-package-manager` ([local packages](../swift-package-manager/references/local-packages.md)) |
+| a queue, heap, ordered collection, sequence or async-sequence algorithm from swift-collections, swift-algorithms or swift-async-algorithms | `swift-package-manager` ([Apple's packages](../swift-package-manager/references/apple-packages.md)) |
+| reusable components, tokens and a design-system package | `apple-platform-ui` ([design-system package](../apple-platform-ui/references/design-system-package.md)) |
+| an app on several Apple platforms: what is shared, target layout, platform gating | [multi-platform structure](references/multi-platform.md), then the specialists it names |
+| Android beside the Apple app, through Skip and the Swift SDK for Android | [Android with Skip](references/android-with-skip.md) |
+| whose turn it is on builds, test runs, Simulators and other shared host resources | `agent-harness` ([resource queue](../agent-harness/references/resource-queue.md)) |
 | test selection, XCTest/XCUITest/xcresult | `apple-platform-testing` |
 | build/run/debug/Simulator | `xcodebuild` |
 | marketing/build number | `app-versioning` |
@@ -114,6 +132,7 @@ gives the order and each client's behavior.
 | build reached testers: stamp cards with the build, move them to QA, draft the What to Test note | `release-qa-handoff` |
 | CI/CD | `cicd` |
 | Issues/Projects board | `github-projects` |
+| Trello card cleanup and card-to-tracker sync | `trello-pm-card-sync` |
 | marketing site | `app-website` |
 | staged-diff commit text | `commit-message` |
 | check, continue or peer-review the other client's work toward one shared goal (Claude Code ↔ Codex) | `session-handoff` |
@@ -133,7 +152,8 @@ gives the order and each client's behavior.
    comparison plan.
 4. Start the first ready implementation slice with one repository writer and,
    when coordinated resources are selected, scoped Apple resource leases. Run useful independent assignments alongside it;
-   resource contention queues the affected operation, not the entire task.
+   resource contention queues the affected operation in the
+   [resource queue](../agent-harness/references/resource-queue.md), not the entire task.
 5. Run the minimum checks justified by impact and risk. Every Swift change must
    pass [Swift format and compile acceptance](../apple-platform-testing/SKILL.md#swift-format-and-compile-acceptance):
    swift-format in the gate's recorded mode, lint, then a compile with no

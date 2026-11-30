@@ -24,7 +24,10 @@ first edit, before the PR split is final and before any task is assigned:
 
 - **What is shared and where it lives.** Logic that more than one target needs
   goes in the project's shared module, a local Swift package unless the project
-  already has another convention. UI that more than one platform shows is built
+  already has another convention
+  ([local packages](../../swift-package-manager/references/local-packages.md)).
+  Views that repeat across screens go in its
+  [design-system package](../../apple-platform-ui/references/design-system-package.md). UI that more than one platform shows is built
   once when those platforms use the same UI framework: a shared component laid
   out from the available width, not from the device or orientation. When they
   do not (UIKit beside AppKit, or a storyboard the feature must keep), share
@@ -32,6 +35,9 @@ first edit, before the PR split is final and before any task is assigned:
   Name the modules and their dependency direction.
 - **The platform seams.** List the places that must differ per platform, such
   as a PDF view or a drawing surface wrapped for each platform's view system.
+  [Multi-platform structure](multi-platform.md) lists what each Apple platform
+  keeps and how platform-only code is gated; an app that also targets Android
+  follows [Android with Skip](android-with-skip.md).
   New code for this change that is not a seam goes in the shared modules, not
   in an app target.
 - **A feature that already exists on one platform.** Extending it to another
@@ -66,6 +72,12 @@ for each framework the change touches.
 
 - Read the existing logic around the change and reuse its types, helpers and
   components; the small-change path's reuse rule applies to every change.
+- Write logic once. When the change needs something that exists, use it; when
+  it adds a second use, both places share one implementation; when a second
+  build target needs it, it moves to a local package
+  ([local packages](../../swift-package-manager/references/local-packages.md#decide-where-the-code-goes)).
+  Copying a function, formatter, validator or view to change one line is a
+  defect a reviewer reports.
 - Change only what the task needs. The stable branch works; do not refactor,
   rename, reformat or move code the task does not require. Moving code into a
   shared module because step 2's design calls for it is required work; a

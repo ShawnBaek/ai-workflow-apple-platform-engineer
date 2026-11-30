@@ -374,9 +374,10 @@ error `-67054`. They are evidence or hypotheses until a controlled comparison
 proves causality.
 
 A fully usable runtime has further layers that health does not run, because
-they boot devices, install apps or run tests: a monitored boot of a temporary
-device (named and deleted as in
-[destination reuse](../../xcodebuild/SKILL.md#choose-and-reuse-a-simulator-destination)),
+they boot devices, install apps or run tests: a monitored boot of a pooled
+device, or of a temporary one only where
+[destination reuse](../../xcodebuild/SKILL.md#choose-and-reuse-a-simulator-destination)
+and the user allow creating it,
 a second boot when stability is an acceptance criterion, a system-app
 launch, project install and launch, XCTest execution with counts,
 hierarchy/screenshot/touch observation, and session shutdown.

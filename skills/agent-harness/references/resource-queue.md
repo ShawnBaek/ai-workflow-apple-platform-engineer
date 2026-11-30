@@ -1,0 +1,130 @@
+# Take turns on shared resources with the resource queue
+
+Several agent sessions on one Mac share its build capacity, its Simulators, DerivedData folders, the Sketch app and the archive lane. The resource queue orders them: a session asks for the resources its next step needs, sees who is running and who is waiting, runs in its turn and gives the resources back. It works for every client and needs no coordinator, harness or account.
+
+The queue is for standalone work. When a [coordinator](coordinator-setup.md) is configured, its leases stay the authority for the resources they cover; the queue can still decide whose turn it is before the lease is requested, and never replaces a lease.
+
+## Run it
+
+The wrapper is `scripts/resource-queue.sh` in this skill's folder (in the Claude Code plugin, `${CLAUDE_PLUGIN_ROOT}/skills/agent-harness/scripts/resource-queue.sh`; the session status names its full path). It compiles `resource_queue.swift` once per revision with the selected Xcode's `swiftc`. Below, `Q` stands for that path.
+
+```sh
+Q=<agent-harness skill folder>/scripts/resource-queue.sh
+"$Q" status                      # who runs, who waits, in what order, and what was dropped
+"$Q" host                        # this Mac's recommended heavy and Simulator slots
+```
+
+### One command: `run`
+
+Use `run` for anything that is one command, such as a build, a test run or an archive. It queues the request, waits for its turn, runs the command and releases the request when the command ends, whether it passed, failed or was stopped.
+
+```sh
+"$Q" run --resource heavy --resource simulators --resource simulator:<UDID> \
+  --label "MyApp unit tests" -- \
+  xcodebuild test -scheme MyApp -destination id=<UDID> -parallel-testing-enabled NO
+```
+
+- `run` waits at most `--wait` (30 minutes by default) and exits 75 without running anything when its turn has not come by then.
+- Once the command starts, `run` returns the command's own exit status.
+- In the background, bound the command as well: `"$Q" run ... -- <plugin>/hooks/deadline.sh 30m -- <command>`. The queue bounds the wait and the [deadline wrapper](host-resources.md) bounds the work.
+- Tell the user what is queued, behind whom and until when, instead of waiting silently.
+
+### Several steps: `acquire`, `wait`, `heartbeat`, `release`
+
+Use these when the work is not one command: a Simulator used across several tool calls, an Xcode MCP build, a Sketch editing session.
+
+```sh
+"$Q" acquire --resource simulators --resource simulator:<UDID> --label "MyApp onboarding screenshots"
+# q-1a2b3c4d running ...            -> go ahead
+# q-1a2b3c4d waiting position 2 ... -> do other work, then:
+"$Q" wait q-1a2b3c4d --timeout 10m  # exit 0 once it runs, 75 while it still waits
+"$Q" heartbeat q-1a2b3c4d           # at least once per lease while holding it
+"$Q" run --in q-1a2b3c4d --resource heavy --resource simulators --resource simulator:<UDID> \
+  -- xcodebuild test -scheme MyApp -destination id=<UDID> -parallel-testing-enabled NO
+"$Q" release q-1a2b3c4d             # as soon as the last step ends, on failure too
+```
+
+A step inside a held ticket passes it with `--in <ticket>`, as the `run` above does. The keys that ticket holds are then free for the step and take no second slot, so the step waits only for what it adds (`heavy` here). It also does not wait behind requests that are still waiting, because one of them may be waiting for the ticket the step runs in. Without `--in`, every request takes its turn, including two requests from one session, such as a lead's parallel workers: one session does not get two builds, two Sketch sessions or two Simulators on one slot. `--in` accepts only a running ticket of the same session.
+
+An `acquire` request has a lease (`--ttl`, 15 minutes by default, at most 24 hours) counted from its last `acquire`, `wait` or `heartbeat`, whether it is waiting or running. Renew it while the work goes on, and set `--ttl` longer than the longest single step, such as one Xcode MCP test call, because a session cannot renew in the middle of a call. A client that does not export `CLAUDE_CODE_SESSION_ID` passes the same `--session <id>` (or sets `APE_QUEUE_SESSION`) on every call, so `release` recognizes the ticket's owner. Record the ticket with the task's other owned items and release it before ending the turn or waiting for the user.
+
+## Name the resources
+
+A request names every resource its step needs, and nothing more: a waiting request keeps its place on each key it names, so an unneeded key holds other sessions back. Keys are lowercase; a path after the colon is resolved through symlinks, so two spellings of one folder are one key.
+
+| Key | Use it for | Slots |
+| --- | --- | --- |
+| `heavy` | Any `xcodebuild` build, test or archive, `swift build`, `swift test`, a repository gate script, an Xcode MCP build or test | `host` recommends 1 to 3 |
+| `simulators` | Using any Simulator: boot, install, launch, UI test, screenshot | `host` recommends 1 to 3 |
+| `simulator:<UDID>` | That one device, together with `simulators` | 1 |
+| `derived-data:<path>` | Building into, or cleaning, a DerivedData folder that more than one checkout uses | 1 |
+| `sketch` | Editing a document through the Sketch app, which serves one editing session at a time | 1 |
+| `xcode-ui` | Driving the user's open Xcode window (scheme, run destination, Xcode MCP run tools) | 1 |
+| `macos-gui` | A foreground macOS UI test or other work that takes the screen | 1 |
+| `archive:<bundle id>` | Archiving and uploading one app, so build numbers and uploads stay in order | 1 |
+| `coresimulator-registry` | Runtime-wide Simulator work: runtime install, registry repair | 1 |
+
+A test run on a Simulator names three keys: `heavy`, `simulators` and `simulator:<UDID>`. A build for the same device names only `heavy`, because the build does not boot it. A step that runs inside a ticket the session already holds names the keys it uses and passes `--in <ticket>` ([several steps](#several-steps-acquire-wait-heartbeat-release)). Another key of the same shape (`kind` or `kind:value`) works for anything else sessions must not do at once.
+
+## Choose the priority
+
+| Priority | When |
+| --- | --- |
+| `urgent` | Only when the user says this request goes first. |
+| `high` | The user is waiting on this result now, or it is a release gate with a deadline. |
+| `normal` | The default. |
+| `low` | Work nobody is waiting on: a full-suite rerun, screenshots to refresh, exploration, cleanup. |
+
+Requests are granted by priority, then by arrival. A `normal` or `low` request rises one level for every 15 minutes it waits, up to `high`, so it cannot starve. Do not raise a priority to skip the line; say why in `--label` when it is `high`.
+
+## Size the host and the Simulator pool
+
+`"$Q" host` reads the Mac's cores and memory and recommends how much runs at once. `"$Q" host --apply` stores the recommendation and `"$Q" capacity <key> <slots>` sets one value by hand. Both change host policy, so they need the user's approval. Until then every key has one slot.
+
+| Slots | `heavy`: builds and test runs at once | `simulators`: Simulators in use at once |
+| --- | --- | --- |
+| 1 | Fewer than 8 performance cores, or less than 32 GB | Fewer than 8 cores, or less than 24 GB |
+| 2 | 8 or more performance cores and 32 GB or more | 8 or more cores and 24 GB or more |
+| 3 | 12 or more performance cores and 48 GB or more | 12 or more cores and 48 GB or more |
+
+An 8-core Mac with 6 performance cores and 32 GB therefore carries one build and two Simulators.
+
+These are starting values chosen from core and memory counts, not measurements of a project. Lower them when the session status reports the host overloaded while the queue is the only source of heavy work; raise them only after builds and tests ran at the lower value without the host staying overloaded.
+
+The Simulator pool follows from the `simulators` slots:
+
+- **One slot: one session at a time.** Keep one device per device type the projects need (one iPhone, one iPad, one watch pair). A session queues, boots or reuses the device, uses it, shuts down what it booted and releases. No second device of a type is created.
+- **Two or three slots: a little slack.** Two or three sessions use different devices at once. A second device of one type is worth creating only when two sessions keep queuing for that same type and the user approves it.
+- **Never a device per session, agent, run, locale or retry.** Waiting for a pooled device costs less than another booted Simulator.
+
+Every pooled device carries the name Xcode gives a new device of that type, which is the device type's own name (`iPhone 17 Pro`, `iPad Pro 11-inch (M5)`), never a task, agent or project name. Names can repeat across runtimes, so commands always address a device by UDID, and ownership is the queue ticket, not the name. [Destination reuse](../../xcodebuild/SKILL.md#choose-and-reuse-a-simulator-destination) owns selection, creation and shutdown.
+
+Hand a device over cleanly: before `release`, end the sessions and processes this task started on it and remove status-bar overrides it set. Leave it booted when `status --resource simulator:<UDID>` shows a waiter; otherwise shut it down only if this task booted it.
+
+## When a session stops without releasing
+
+Every command first drops the requests whose owner is gone, then grants what became free, and `status` lists what was dropped under `RECENTLY DROPPED`.
+
+| Request | Dropped when | Shown as |
+| --- | --- | --- |
+| `run`, waiting or running | Neither the wrapper nor its command is alive (pid and start time) | `waiter_exited`, `owner_exited` |
+| `acquire`, waiting or running | Its lease ran out with no `wait` or `heartbeat` | `waiter_expired`, `lease_expired` |
+| `run`, waiting | It was stopped by a signal, or its `--wait` ran out | `cancelled`, `wait_timeout` |
+| Any | Another session removed it with `release --force` | `force_released` |
+
+A dropped request does not prove the resource is clean: a killed test run can leave a Simulator booted with its app running. The next owner checks the resource's state before using it, as the [standalone ownership check](project-customization.md#standalone-ownership-check) describes.
+
+`release <ticket>` works only for the session that owns the ticket. `release <ticket> --force` removes another session's request; use it only when the user approves it, after `status` shows why the owner cannot release it.
+
+## What the queue does not do
+
+- It is cooperative. It orders the sessions that use it and cannot see a build started without it, the user's own Xcode builds, or another Mac. Keep running the standalone ownership check.
+- A `run` wrapper stopped with SIGKILL keeps its ticket until its command has ended too.
+- It does not start, pause or wake sessions. A session that was told to wait calls `wait` again or uses `run`, which waits by itself.
+- It does not approve anything. Creating, erasing or deleting a Simulator, changing capacities and forcing a release still need the user.
+
+## With the Claude Code plugin
+
+The session status adds a `Resource queue:` line while requests exist, and its guidance names the wrapper's path. Before a Bash tool call, the status hook reads the queue: while another session holds or waits for `heavy`, an `xcodebuild` build or test, `swift build`, `swift test` or gate script that is not wrapped in `run --resource heavy` is denied with the command to run instead. Nothing is denied while the queue is empty or unreadable, or once this session holds `heavy` itself. The hook reads the command behind the wrapper whether the wrapper is written by its path or through a variable such as `"$Q"`, so the deadline, overload and Simulator checks still apply to a queued command. The hook cannot wrap an Xcode MCP build or test tool, so `acquire` `heavy` before calling one. `APE_QUEUE_ENFORCE=0` in the environment Claude Code starts with turns the check off; that is the user's switch, not a per-command option.
+
+Environment: `APE_QUEUE_HOME` moves the state (default `~/Library/Application Support/apple-platform-engineer/resource-queue`), `APE_QUEUE_SESSION` and `APE_QUEUE_CLIENT` (or `--session` and `--client`) name the owner when the client does not export `CLAUDE_CODE_SESSION_ID`, and `APE_QUEUE_AGING_SECONDS` changes the 15-minute aging step (0 turns it off).

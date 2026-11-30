@@ -32,8 +32,8 @@ issue readback; it does not require a Project, branch or PR.
    status field, and option IDs.
 2. With approval, create or update the Issue if it is the agreed work unit.
 3. Move the existing Project item to `Ready` only when its acceptance criteria
-   and dependencies are known. Move it to `In Progress` only after the writer
-   lease and branch are established.
+   and dependencies are known. Move it to `In Progress` only after the branch
+   exists and, when a coordinator is configured, the writer lease is held.
 4. Create the PR through the repository's normal branch and verification flow.
    Include the Issue reference, tests actually run, relevant artifacts, and
    anything intentionally not run.

@@ -52,7 +52,7 @@ screenshot operation uses the leased UDID explicitly.
   conservatively case-fold/Unicode-normalize path ancestry so APFS spelling
   aliases cannot create a second lease.
 - **Package resolution:** a build-only lease is insufficient because resolution
-  can write tracked `Package.resolved` or project package metadata. Set
+  can write tracked `Package.resolved` or project package metadata.
   Every build tuple, including `none`, therefore requires the same run's source
   writer lease. Set `package_resolution_mode` to `swiftpm_lockfile` or
   `xcode_project_packages`; hold the same run's source-writer lease, and for

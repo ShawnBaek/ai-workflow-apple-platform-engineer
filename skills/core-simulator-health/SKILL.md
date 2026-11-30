@@ -38,7 +38,7 @@ and do not bypass an active coordinator or repair a resource owned by another ta
    alter CoreSimulator databases, mounts, Cryptex assets, or images.plist
    without a separate exact authorization.
 7. Preserve user-owned devices and data. Prefer an exact temporary device for an
-   explicitly authorized destructive diagnostic; name it and record its UDID as
+   explicitly authorized destructive diagnostic; create it and record its UDID as
    in [destination reuse](../xcodebuild/SKILL.md#choose-and-reuse-a-simulator-destination)
    step 3, and delete that task-created device when the diagnostic ends.
    Ordinary validation reuses a destination under that section.

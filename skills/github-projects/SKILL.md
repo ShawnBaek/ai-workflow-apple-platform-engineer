@@ -61,7 +61,7 @@ Use these Project statuses only when an existing Project has no configured mappi
 | --- | --- |
 | Backlog | Candidate work, not yet selected. |
 | Ready | Scoped and unblocked; no writer currently owns it. |
-| In Progress | Work is underway; each mutation is serialized by the required writer lease. |
+| In Progress | Work is underway; each mutation is serialized by the one repository writer (its writer lease, when a coordinator is configured). |
 | In Review | A PR exists and review/required checks remain. |
 | Done | Merged or otherwise accepted with evidence linked. |
 | Blocked | Cannot safely continue; record the blocker and owner. |
