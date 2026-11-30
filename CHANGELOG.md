@@ -4,12 +4,42 @@ Notable changes to Apple Platform Engineer, in the format of [Keep a Changelog](
 
 ## [Unreleased]
 
+## [2.5] - 2026-11-30
+
+Sessions on one Mac now take builds, test runs and Simulators in turn through a priority queue, Simulators become a small shared pool under their default names, and the collection gains rules for sharing code through local packages, a design-system package, multi-platform structure and Android with Skip.
+
+### Migration
+
+- **Private harnesses: re-observe the skill bundle** ([#144], [#145], [#146]). They change `agent-harness` (references, the new `scripts/` folder and the verifier's tests), which every harness requires, so re-derive `expected_bundle_sha256` as the 2.0.0-beta.12 Migration item describes. The verifier's Swift sources are unchanged, so `runtime-identity` stays.
+- **Expect heavy work to be queued** ([#146]). In Claude Code, while another session holds or waits for the `heavy` slot in the resource queue, an `xcodebuild` build or test, `swift build`, `swift test` or `gate.sh` that is not wrapped in `resource-queue.sh run --resource heavy` is denied with the command to run instead. Nothing is denied while the queue is empty. `APE_QUEUE_ENFORCE=0` in the environment Claude Code starts with turns the check off.
+- **Simulators created by agents keep the device type's name** ([#146]). The `agent-<task-id> <device type>` naming and delete-at-task-end rule is gone. Devices that earlier releases created under that name are not touched; rename or delete them yourself when no session uses them.
+
+### Added
+
+- **Resource queue for shared host resources** ([#146], [resource queue](skills/agent-harness/references/resource-queue.md)). About 22 sessions built and booted Simulators on one 8-core Mac at once and the host reached a load of 90 to 330; the coordinator only admits or refuses, and standalone sessions had point-in-time probes and no way to wait in order. `skills/agent-harness/scripts/resource-queue.sh` (Swift, compiled once per revision, no harness needed, for every client) keeps one host-wide queue:
+  - `run --resource <key>... [--priority urgent|high|normal|low] -- <command>` queues the command, waits for its turn, runs it and releases the request when it ends; `acquire`, `wait`, `heartbeat` and `release` do the same for work that spans several steps;
+  - `status` shows who runs and who waits, in grant order, with the owner session, client, label, resources, age and what was dropped;
+  - a request is granted when every resource it names has a free slot and no request ahead of it wants one of them; `normal` and `low` requests rise one level per 15 minutes of waiting, so they cannot starve;
+  - a `run` request is dropped when neither its wrapper nor its command is alive, and an `acquire` request when its lease runs out, so a session that died does not hold a slot;
+  - `host` reads the Mac's cores and memory and recommends how many builds (`heavy`) and Simulators (`simulators`) run at once; `capacity` sets a value.
+
+  The Claude Code session status shows a `Resource queue:` line and names the wrapper, and the status hook sends an unqueued build or test back to the queue while another session holds or waits for the heavy slot.
+
+  Limits: the queue is cooperative and cannot see work started without it, the hook cannot wrap an Xcode MCP build or test tool, and a dropped request does not prove the resource is clean.
+- **Shared code in local Swift packages** ([#146], [local packages](skills/swift-package-manager/references/local-packages.md)). Before this release the collection said to reuse existing code and to put logic that two targets need in "the project's shared module", but had no rule for a second use, no package layout and no review check for copied logic. The new reference decides where code goes by how many places need it, gives the layering and dependency direction, the manifest, how the package joins the Xcode project, how to move code and what stays out.
+- **Design-system package** ([#146], [design-system package](skills/apple-platform-ui/references/design-system-package.md)). Rows, cells, cards, controls and state views that a second screen needs are built once in a package and composed; tokens replace literal values. The rule targets what repeats: a screen that exists once stays in its feature.
+- **Multi-platform structure** ([#146], [multi-platform structure](skills/apple-platform-engineer/references/multi-platform.md)). What is shared and what each platform keeps for iOS, iPadOS, a foldable iPhone, watchOS, macOS, tvOS and visionOS, how the targets are laid out, the order of preference for gating platform-only code, and what to build and check after a shared change.
+- **Android with Skip** ([#146], [Android with Skip](skills/apple-platform-engineer/references/android-with-skip.md)). The two routes Skip documents (a dual-platform app, or shared frameworks for a separate Android app), native and transpiled modes, what is shared, transpiled and bridged, the project layout, setup, gating, build and test commands and limits, read from Skip's and swift.org's documentation on 2026-11-30 with links.
+
 ### Changed
 
+- **Simulators are a shared pool** ([#146], [destination reuse](skills/xcodebuild/SKILL.md#choose-and-reuse-a-simulator-destination)). A session holds a device's queue ticket while using it and releases it; it does not create a device per task. How many devices exist follows the host's size: one per device type on a small Mac, a second of a type only with slack and approval. A created device gets the name Xcode gives a new device of that type and stays for later sessions; the one temporary device is for an approved destructive diagnostic or a test that must erase data.
+- **The lead, `swift-package-manager`, `apple-platform-ui`, `code-review` and `xcode-preview-design` link the new rules** ([#146]). The lead's mandatory gates state the write-once and take-your-turn rules and its routing map reaches all five references and `trello-pm-card-sync`; the review checklist gains a Shared code item and a design-system check under Reuse; two `capabilityRouting` cases keep the routes from being dropped.
 - **Design before splitting the work** ([#145], [before coding](skills/apple-platform-engineer/references/before-coding.md#2-design-before-splitting-the-work)). The lead's before-coding steps gain one: when a change touches more than one build target, or is carried out by more than one worker, session or PR, write down what is shared and where it lives, the platform seams and the PR sequence before the first edit and before assigning tasks. UI is built once only where the platforms share a UI framework; otherwise the logic is shared and the views are recorded as a seam. A feature that exists on one platform has its shareable parts moved into shared modules when it is extended to another, instead of being written a second time, and the "do not refactor" rule now says so. The lead's batch-delegation paragraph states that path ownership and merge order are not a design. Reported after a lead session divided a multi-platform release among sessions by file ownership alone, which produced a separate editor per platform. A `ruleConsistency` case keeps the rule and its exception together.
 
 ### Fixed
 
+- **Review of the whole collection** ([#146]). `session-handoff` joins the guard-line fixture, so its guard can no longer be dropped unnoticed. The verifier command map lists the `handoff` and `sessions` subcommands that exist. `host-resources` says which background commands the plugin actually checks for a deadline and relates its three limits (queue slots, coordinator capacity, booted-device budget). `github-projects` no longer requires a writer lease that standalone work never has. `core-data` migration testing asks for one destination per platform instead of an iPhone and an iPad. A garbled sentence in `concurrent-project-resources` is repaired, `apple-development-health` names `core-simulator-health` as a repair owner, the test plan lists `session-handoff` among the unaudited skills, and two shipped references no longer call themselves drafts.
 - **`apple-platform-performance`: off-main work, waiting on main and closure isolation** ([#144]). Item 7 showed only `Task.detached` and never said that a `nonisolated async` function runs on its caller's actor under `NonisolatedNonsendingByDefault` (part of Xcode's Approachable Concurrency setting), so an agent could mark a decode `nonisolated` and still run it on the main thread; it now shows `@concurrent` and says how to confirm where the work ran. Item 8 told agents to replace every lock with an actor; it now separates short critical sections (`Mutex`, `OSAllocatedUnfairLock`) from suspending work, and states that an actor is reentrant, so a cache check followed by an `await` can start the same fetch several times. Item 23 and the `code-review` checklist now cover a closure that is inferred `@MainActor` without a diagnostic: when a framework calls it on another queue it traps at runtime in Swift 6 language mode and silently runs off the main actor in Swift 5 mode. Item 3 drops an unsourced row-count threshold for Apple's "profile, then switch" guidance, the 400 ms launch goal cites WWDC19 session 423, Item 11 no longer claims where `AsyncImage` decodes and adds downsampling, Item 18 no longer calls store creation in `App.init()` safe when a migration is pending, and Item 21 uses `OSSignposter`.
 - **`core-data`: batch requests and store removal** ([#144]). The concurrency reference said `automaticallyMergesChangesFromParent` or an explicit merge keeps the UI context current; a batch insert, update or delete posts no save notification, so it now requires merging the returned object IDs and shows how. The skill also states how to remove a store (`destroyPersistentStore`, then the files), because deleting only the `.sqlite` file leaves the `-wal` and `-shm` sidecars and the data in them.
 
@@ -310,7 +340,8 @@ This entry covers the 49 pull requests merged to `main` after 2.0.0-beta.9, whic
 - Fail-open authorization paths are closed: a `stop` ends the run's authority, a later `rejected` repository decision revokes approval, dispatch re-reads the clock after health probes, and a direct Issue target must be the bound Issue ([#90]).
 - Observed staged and outgoing paths list both sides of a rename, so content cannot leave an unauthorized directory unchecked ([#73]).
 
-[Unreleased]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/compare/v2.4...HEAD
+[Unreleased]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/compare/v2.5...HEAD
+[2.5]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/compare/v2.4...v2.5
 [2.4]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/compare/v2.3...v2.4
 [2.3]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/compare/v2.2...v2.3
 [2.2]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/compare/v2.1...v2.2
@@ -413,3 +444,4 @@ This entry covers the 49 pull requests merged to `main` after 2.0.0-beta.9, whic
 [#142]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/pull/142
 [#144]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/pull/144
 [#145]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/pull/145
+[#146]: https://github.com/ShawnBaek/ai-workflow-apple-platform-engineer/pull/146
