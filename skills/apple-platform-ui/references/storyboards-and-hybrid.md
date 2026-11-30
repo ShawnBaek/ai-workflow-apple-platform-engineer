@@ -1,6 +1,6 @@
 # Storyboards, programmatic UIKit, and hybrid interfaces
 
-Proposed reference for `apple-platform-ui`. Load it when the affected screen uses a storyboard/XIB, UIKit construction in code, or a UIKit/SwiftUI boundary. This file is a workspace draft, not an installed skill.
+Load this reference when the affected screen uses a storyboard/XIB, UIKit construction in code, or a UIKit/SwiftUI boundary.
 
 ## Identify how this screen is built
 
@@ -63,4 +63,4 @@ Build the affected target when resource or source changes warrant it, and inspec
 
 Use an existing hosted Swift XCTest to load the scene and check a meaningful connection/behavior when a regression test is justified. Exercise navigation through the real flow when a view-load check cannot prove it. A small manual recorded interaction or an existing focused UI test can suffice; do not add a new XCUITest target or test every storyboard scene for a one-screen edit. Keep custom verification code in Swift and preserve existing Objective-C production code where appropriate.
 
-Report the approach, affected scene/code, observed check, and evidence. No storyboard project was built or run while drafting this reference.
+Report the approach, affected scene/code, observed check, and evidence.

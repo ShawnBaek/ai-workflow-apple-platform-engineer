@@ -1,6 +1,6 @@
 # Simulator verification during code review
 
-Use this reference for changed app behavior that benefits from runtime verification. The reviewer selects scenarios from the actual diff and requirements, performs or directs the checks, and assesses the evidence independently. This is a draft workflow; no app was tested while writing it.
+Use this reference for changed app behavior that benefits from runtime verification. The reviewer selects scenarios from the actual diff and requirements, performs or directs the checks, and assesses the evidence independently.
 
 ## Keep the reviewed code fixed
 

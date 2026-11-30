@@ -39,7 +39,7 @@ Use staged migration when:
   - reopen migrated store
   - readonly/open-failure recovery path (if you support one)
   - mapping model availability
-- Run on both iPhone and iPad simulators for release-critical migration changes.
+- Run on one suitable destination per affected platform; a migration does not depend on the device size, so do not repeat it across devices of one platform.
 
 ## 5) Failure triage map
 
