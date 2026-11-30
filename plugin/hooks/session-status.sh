@@ -24,10 +24,25 @@ esac
 # Lets a reason name the deadline wrapper next to this script by its path.
 APE_PLUGIN_HOOKS=$here
 export APE_PLUGIN_HOOKS
-# At session start, compile the deadline wrapper in the background, so its first use in a
-# background command never waits on a compile.
+# The host's resource queue: its wrapper by path for the agent, and its compiled program for the
+# status line and the heavy-slot check, named only once it exists.
+queue="$(cd "$here/../skills/agent-harness/scripts" 2>/dev/null && pwd)/resource-queue.sh"
+if [ -r "$queue" ] && queue_revision=$(/sbin/md5 -q "${queue%/*}/resource_queue.swift" 2>/dev/null); then
+  APE_QUEUE_SCRIPT=$queue
+  export APE_QUEUE_SCRIPT
+  queue_binary="${APE_DEADLINE_CACHE:-$HOME/Library/Caches/apple-platform-engineer}/resource-queue-$queue_revision"
+  if [ -x "$queue_binary" ]; then
+    APE_QUEUE_BINARY=$queue_binary
+    export APE_QUEUE_BINARY
+  fi
+fi
+# At session start, compile the deadline wrapper and the resource queue in the background, so
+# their first use never waits on a compile.
 case "$input" in
-  *'"SessionStart"'*) /bin/sh "$here/deadline.sh" 1s -- true >/dev/null 2>&1 & ;;
+  *'"SessionStart"'*)
+    /bin/sh "$here/deadline.sh" 1s -- true >/dev/null 2>&1 &
+    [ -r "$queue" ] && /bin/sh "$queue" status --brief >/dev/null 2>&1 &
+    ;;
 esac
 cache="${CLAUDE_PLUGIN_DATA:-$HOME/Library/Caches/apple-platform-engineer}"
 if [ -r "$inventory" ] && revision=$(cat "$inventory" "$source" | /sbin/md5 -q 2>/dev/null); then

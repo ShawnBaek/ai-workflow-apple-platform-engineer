@@ -22,17 +22,17 @@ a coordinator merely because concurrent work cannot be excluded.
 
 ### Standalone ownership check
 
-Just before the action, run the read-only probes for the resources it touches:
+Just before the action, take the resource's turn in the [resource queue](resource-queue.md) (`heavy` for a build or test run, `simulators` and `simulator:<UDID>` for a device), then run the read-only probes for the resources it touches. The queue orders the sessions that use it; the probes catch work started without it:
 
 | Resource | Probe | Another owner's when |
 | --- | --- | --- |
 | Repository | `git status --porcelain` and `git worktree list` in the authoritative checkout | Changes, branches or worktrees this task did not make. Leave them untouched (no stage, stash, reset or checkout over them) and report them. |
 | Builds | `pgrep -x xcodebuild` (`pgrep -x swift-build` for packages), then `ps -o pid=,etime=,args= -p <pid>` | A running build of the same project, workspace, package or derived-data path. Wait, or build into a task-owned `-derivedDataPath` (a task-owned `--scratch-path` for a package; a second `swift build` on the same `.build` already waits for its lock); never stop it. Xcode's own builds do not appear here, so treat the user's open Xcode on the same workspace as theirs. |
-| Simulator | `xcrun simctl list devices booted --json` (destination reuse reads the full inventory), plus the Builds probe's `ps` arguments | A device a running build or test names in `-destination` (`id=<UDID>`, or a name that resolves to it), one the user is running or debugging on from Xcode, or one named `agent-<other task id>`. Choose among the rest by [destination reuse](../../xcodebuild/SKILL.md#choose-and-reuse-a-simulator-destination). An idle booted device that destination reuse selects, including the open Xcode's run destination, is used for this action but is not task-owned: never shut it down, erase or delete it. |
+| Simulator | `resource-queue.sh status`, `xcrun simctl list devices booted --json` (destination reuse reads the full inventory), plus the Builds probe's `ps` arguments | A device another session holds or waits for in the [resource queue](resource-queue.md), one a running build or test names in `-destination` (`id=<UDID>`, or a name that resolves to it), or one the user is running or debugging on from Xcode. Choose among the rest by [destination reuse](../../xcodebuild/SKILL.md#choose-and-reuse-a-simulator-destination) and hold the device's queue ticket while using it. An idle booted device that destination reuse selects, including the open Xcode's run destination, is used for this action but is not task-owned: never shut it down, erase or delete it. |
 | Accounts | The GitHub or Apple identity and approval the project names for this action | Any account, team or release lane not named for this task. |
 
-Record what the task owns as it goes: the exact UDIDs it created or booted, its
-derived-data and output paths, and the child processes it started. Pass the
+Record what the task owns as it goes: its queue tickets, the exact UDIDs it
+booted, its derived-data and output paths, and the child processes it started. Pass the
 selected UDID to every command, and shut down, delete or stop only task-owned
 items. A conflict queues the affected action while unrelated work continues;
 ownership the probes cannot attribute blocks the affected action, not unrelated

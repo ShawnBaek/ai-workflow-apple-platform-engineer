@@ -8,7 +8,9 @@ The version 2 coordinator admits host-wide `heavy_jobs`, `active_devices`, and `
 
 `internal_workers` counts admitted local tool workers, not LLM subagents. A read-only research agent does not consume that budget merely because it is called a worker. Count the resources its actual tools request; use the client's separate effective slot limit for model concurrency.
 
-The lead/client queues work when the coordinator returns `resource_conflict` or `capacity_exceeded`; the coordinator is an admission gate, not a waiter queue or agent launcher. Retry when the conflicting work releases ownership or capacity, within the task's retry policy. Do not duplicate a coordinator, steal an expired lease, kill unrelated processes, or turn on maximum parallel testing to make progress. Model choice follows the [shared routing policy](cost-and-usage.md), which keeps model cost separate from these host resource limits.
+The lead/client queues work when the coordinator returns `resource_conflict` or `capacity_exceeded`; the coordinator is an admission gate, not a waiter queue or agent launcher. The waiter queue is the host's [resource queue](resource-queue.md): sessions on one Mac, with or without a coordinator, enqueue there with a priority, see who runs and who waits, and take builds, test runs, Simulators and other shared resources in turn.
+
+Three limits count different things. The resource queue's `heavy` and `simulators` slots say how many builds and how many Simulators sessions use at once, sized from the Mac's cores and memory by `resource-queue.sh host`. The coordinator's `heavy_jobs` and `active_devices` admit leased work in a guarded run. The Claude Code plugin's `APE_SIMULATOR_BUDGET` (2 by default) counts booted devices, Xcode Preview devices included, and sends one more boot to the user. A request passes only when every limit that applies to it allows it. Retry when the conflicting work releases ownership or capacity, within the task's retry policy. Do not duplicate a coordinator, steal an expired lease, kill unrelated processes, or turn on maximum parallel testing to make progress. Model choice follows the [shared routing policy](cost-and-usage.md), which keeps model cost separate from these host resource limits.
 
 Describe the blocked operation and canonical reason, not “the skill is locked”:
 
@@ -35,6 +37,8 @@ the client cannot wait/resume, preserve the pending operation and its precise
 resumption condition; do not claim background progress. Release this task's
 unneeded leases before waiting for another resource or human input.
 
+Queue heavy work before starting it: run a build, test run or archive as `resource-queue.sh run --resource heavy --label '<what>' -- <command>`, and take a Simulator with `--resource simulators --resource simulator:<UDID>`, as the [resource queue](resource-queue.md) describes. The Claude Code plugin sends an unqueued build or test back to the queue while another session holds or waits for the heavy slot.
+
 Give every background command a deadline. A session wakes only when a background
 command ends, so a build, test run, Simulator capture or watch that hangs on a
 loaded host otherwise leaves the user waiting with no report. Pick a duration
@@ -42,8 +46,10 @@ the work needs on this host (30 minutes by default), tell the user what runs and
 until when, and when the deadline stops it, report that instead of starting it
 again. In Claude Code, run it as `<plugin>/hooks/deadline.sh 30m -- <command>`,
 which stops the command's whole process group at the deadline and exits 124; the
-plugin refuses heavy background work without it and sends a turn back that
-would end while unbounded background work still runs. Processes that launchd
+plugin refuses `xcodebuild`, `swift build`, `swift test`, `simctl boot` and a
+repository `gate.sh` in the background without it, and sends a turn back that
+would end while one of those, a `gh` watch or a `while`/`until` loop still runs
+unbounded. Other background commands are not inspected, so bound them yourself. Processes that launchd
 starts for the command, such as a Simulator's services, are outside that group,
 so after a stopped `simctl boot` check the device state. Without the plugin,
 bound the work itself or run it in the foreground under the client's own timeout.

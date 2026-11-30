@@ -7,10 +7,12 @@ import Foundation
 // branches and worktrees that merged pull requests left there, the handoffs waiting for Claude,
 // every workspace or project open in Xcode with its branch, the booted Simulators and Xcode
 // Preview devices, recent Claude and Codex session activity, the host's load and
-// memory, and the free storage of the working volume. It shows them to the person
+// memory, the free storage of the working volume, and who runs or waits in the host's resource
+// queue. It shows them to the person
 // (`systemMessage`) and gives them to the agent (`additionalContext`). A failure only leaves a
 // fact out or marks it unknown. Before a tool call (PreToolUse) it instead asks the user when
-// the call would stall an overloaded host or break the Simulator rules.
+// the call would stall an overloaded host or break the Simulator rules, and sends heavy work
+// back to the resource queue while another session holds or waits for the heavy slot.
 
 struct Repository {
   var path: String
@@ -454,6 +456,49 @@ func waitingHandoffs(common: String) -> [WaitingHandoff] {
   }
 }
 
+/// A request in the host's resource queue, as `resource-queue.sh status --json` lists it.
+struct QueueTicket {
+  var id: String
+  var session: String
+  var client: String
+  var label: String
+  var resources: [String]
+  var isRunning: Bool
+  var seconds: Int
+}
+
+/// The queue's compiled program, which `session-status.sh` names once it exists; the hook never
+/// compiles it, so a prompt or tool call never waits on a compile.
+let queueBinary = ProcessInfo.processInfo.environment["APE_QUEUE_BINARY"]
+
+/// The queue wrapper by path, as the agent can run it; nil when this installation has none.
+let queueWrapper = ProcessInfo.processInfo.environment["APE_QUEUE_SCRIPT"].map { "'\($0)'" }
+
+/// Every live request in the resource queue, running ones first; nil when unknown.
+func queueTickets() -> [QueueTicket]? {
+  guard let queueBinary, let text = run([queueBinary, "status", "--json"]),
+    let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+  else { return nil }
+  func tickets(_ key: String, running: Bool) -> [QueueTicket] {
+    (object[key] as? [[String: Any]] ?? []).compactMap { ticket in
+      guard let id = ticket["id"] as? String else { return nil }
+      return QueueTicket(
+        id: id, session: ticket["session"] as? String ?? "",
+        client: ticket["client"] as? String ?? "agent", label: ticket["label"] as? String ?? "",
+        resources: ticket["resources"] as? [String] ?? [], isRunning: running,
+        seconds: ticket[running ? "running_seconds" : "age_seconds"] as? Int ?? 0)
+    }
+  }
+  return tickets("running", running: true) + tickets("waiting", running: false)
+}
+
+/// The queue in one line, as `status --brief` words it; nil when it is empty or unknown.
+func queueSummary() -> String? {
+  guard let queueBinary, let text = run([queueBinary, "status", "--brief"]), !text.isEmpty
+  else { return nil }
+  return text
+}
+
 func ago(minutes: Int) -> String {
   switch minutes {
   case 0: return "just now"
@@ -505,7 +550,8 @@ func gigabytes(_ bytes: Int64) -> String {
 func lines(
   here: Repository, leftovers: Leftovers?, handoffs: [WaitingHandoff],
   xcode: [(String, Repository)]?,
-  simulators: Simulators?, sessions: SessionInventory.Scan?, host: Host, home: String
+  simulators: Simulators?, sessions: SessionInventory.Scan?, host: Host, home: String,
+  queue: String? = nil
 ) -> [String] {
   var out = [String]()
   let loadText = String(format: "load %.0f on %d cores", host.load, host.processors)
@@ -577,6 +623,7 @@ func lines(
       "\(gigabytes(free)) free" + (host.totalBytes.map { " of \(gigabytes($0))" } ?? "")
     } ?? "free space unknown"
   out.append("Host: \(loadText), \(memoryText), storage \(storage) on \(host.volume)")
+  if let queue { out.append("Resource queue: \(queue)") }
   if let sessions {
     func oneLine(_ text: String) -> String {
       String(
@@ -615,11 +662,14 @@ struct SimpleCommand {
   var background = false
   /// A `while` or `until` loop runs it, or it opens one.
   var loop = false
+  /// The resources `resource-queue.sh run` queues it for; nil when it is not queued.
+  var queued: [String]?
 }
 
 /// The simple commands of a Bash command line, quotes removed and quoted text kept as one word,
 /// after the assignments, wrappers (`env`, `sudo`, `caffeinate`, `xcrun` with its options, the
-/// plugin's `deadline.sh` with its duration) and shell keywords (`if`, `then`, `do`, ...) that run
+/// plugin's `deadline.sh` with its duration, `resource-queue.sh run` through its `--`) and shell
+/// keywords (`if`, `then`, `do`, ...) that run
 /// the next word as the command. The script of `sh -c` is read as commands too. Only a command's
 /// first word names what it runs, so a word mentioned in an argument (`grep xcodebuild`, a
 /// commit message) never counts.
@@ -696,6 +746,7 @@ func simpleCommands(_ command: String) -> [SimpleCommand] {
     if raw[0] == "done", !openLoops.isEmpty { openLoops.removeLast() }
     var words = raw
     var deadline = false
+    var queued: [String]?
     while let first = words.first {
       let name = (first as NSString).lastPathComponent
       let second = words.dropFirst().first.map { ($0 as NSString).lastPathComponent }
@@ -710,6 +761,20 @@ func simpleCommands(_ command: String) -> [SimpleCommand] {
         if !words.isEmpty { words.removeFirst() }  // the duration
         if words.first == "--" { words.removeFirst() }
         deadline = true
+      } else if name == "resource-queue.sh"
+        || shells.contains(name)
+          && second == "resource-queue.sh"
+      {
+        // `resource-queue.sh run <options> -- <command>` runs the command in its turn; any
+        // other subcommand is the queue itself.
+        let rest = Array(words.dropFirst(name == "resource-queue.sh" ? 1 : 2))
+        guard rest.first == "run", let separator = rest.firstIndex(of: "--") else { break }
+        let options = rest[..<separator]
+        queued =
+          (queued ?? [])
+          + options.indices.filter { ["--resource", "-r"].contains(options[$0]) }
+          .compactMap { $0 + 1 < separator ? options[$0 + 1].lowercased() : nil }
+        words = Array(rest[(separator + 1)...])
       } else if name == "xcrun" {
         words.removeFirst()
         while let option = words.first, option.hasPrefix("-") {
@@ -731,11 +796,13 @@ func simpleCommands(_ command: String) -> [SimpleCommand] {
         inner.deadline = inner.deadline || deadline
         inner.background = inner.background || background
         inner.loop = inner.loop || looped
+        inner.queued = inner.queued ?? queued
         result.append(inner)
       }
     } else {
       result.append(
-        SimpleCommand(words: words, deadline: deadline, background: background, loop: looped))
+        SimpleCommand(
+          words: words, deadline: deadline, background: background, loop: looped, queued: queued))
     }
   }
   return result
@@ -862,8 +929,9 @@ func simulatorReasons(_ event: [String: Any], simulators: () -> Simulators?) -> 
     case "create", "clone":
       var reason =
         "`simctl \(call.subcommand)` adds a Simulator. Reuse an existing device first; create one "
-        + "only when the user approves, name it `agent-<task-id> <device type>` and delete it "
-        + "when the task ends."
+        + "only when the user approves, under the device type's own name as Xcode gives it "
+        + "(`iPhone 17 Pro`, never a task or agent name), and keep it as a shared device that "
+        + "sessions take turns on through the resource queue."
       if let available = simulators()?.available, !available.isEmpty {
         let sameType = available.filter { device in
           call.arguments.contains {
@@ -881,9 +949,9 @@ func simulatorReasons(_ event: [String: Any], simulators: () -> Simulators?) -> 
       reasons.append(reason)
     case "delete", "erase":
       reasons.append(
-        "`simctl \(call.subcommand)` permanently removes Simulator devices or their data. Unless "
-          + "the device is one this task created, it may belong to another session or to the "
-          + "user; name the exact devices to the user first.")
+        "`simctl \(call.subcommand)` permanently removes Simulator devices or their data. "
+          + "Simulators are shared between sessions and the user, so name the exact devices to "
+          + "the user first.")
     case "shutdown" where call.arguments.first == "all":
       reasons.append(
         "`simctl shutdown all` stops every "
@@ -1033,6 +1101,35 @@ if event["hook_event_name"] as? String == "PreToolUse" {
     ])
     exit(0)
   }
+  // A build or test run started beside the queue while another session holds or waits for the
+  // heavy slot is what overloads the host; it goes back to take its turn. Nothing is denied
+  // while the queue is empty or unknown, or once this session holds the slot itself.
+  if environment["APE_QUEUE_ENFORCE"] != "0", event["tool_name"] as? String == "Bash",
+    let queueWrapper,
+    let command = (event["tool_input"] as? [String: Any])?["command"] as? String,
+    let work = simpleCommands(command).lazy.filter({ $0.queued?.contains("heavy") != true })
+      .compactMap({ heavyProgram($0.words) }).first(where: { $0 != "simctl boot" }),
+    let tickets = queueTickets()?.filter({ $0.resources.contains("heavy") }),
+    !tickets.contains(where: { $0.isRunning && $0.session == ownID && !ownID.isEmpty }),
+    let first = tickets.first(where: { $0.session != ownID || ownID.isEmpty })
+  {
+    let others = tickets.filter { $0.session != ownID || ownID.isEmpty }.count
+    let label = first.label.isEmpty ? "" : " \"\(first.label)\""
+    write([
+      "hookSpecificOutput": [
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason":
+          "apple-platform-engineer: \(others) request(s) from other sessions hold or wait for "
+          + "this Mac's heavy slot in the resource queue (first: \(first.client):\(first.session)"
+          + "\(label), \(first.isRunning ? "running" : "waiting") \(first.seconds / 60) min). "
+          + "Starting \(work) beside them overloads the host. Run it in its turn as "
+          + "`\(queueWrapper) run --resource heavy --label '<what this is>' -- <command>`, with "
+          + "the deadline wrapper around the command when it runs in the background, and read "
+          + "`\(queueWrapper) status` for who is ahead.",
+      ]
+    ])
+    exit(0)
+  }
   var reasons = [String]()
   if let work = heavyWork(event) {
     let measured = host(cwd: cwd)
@@ -1088,6 +1185,7 @@ let xcode = Box<[(String, Repository)]?>(nil)
 let simulatorState = Box<Simulators?>(nil)
 let sessions = Box<SessionInventory.Scan?>(nil)
 let machine = Box<Host?>(nil)
+let queueState = Box<String?>(nil)
 let group = DispatchGroup()
 func concurrently(_ work: @escaping @Sendable () -> Void) {
   DispatchQueue.global().async(group: group, execute: work)
@@ -1114,6 +1212,7 @@ concurrently {
     ownClient: "claude", ownID: ownID, deadline: deadline)
 }
 concurrently { machine.value = host(cwd: cwd) }
+concurrently { queueState.value = queueSummary() }
 // Whatever is not in by the deadline stays unknown; the status never outlives its budget.
 _ = group.wait(timeout: .now() + max(0, deadline.timeIntervalSinceNow) + 0.5)
 
@@ -1123,7 +1222,8 @@ let measured =
 let shown = lines(
   here: here.value, leftovers: leftoverState.value, handoffs: handoffState.value,
   xcode: xcode.value,
-  simulators: simulatorState.value, sessions: sessions.value, host: measured, home: home)
+  simulators: simulatorState.value, sessions: sessions.value, host: measured, home: home,
+  queue: queueState.value)
 var guidance =
   "Live session environment, read just now. Before editing, building, testing, committing or "
   + "publishing, confirm the target directory, Xcode container, branch and worktree match the "
@@ -1133,6 +1233,14 @@ var guidance =
   + "continuation or read-only peer review instead of starting the task again. "
   + "Reuse a booted or existing Simulator; never create, delete, erase or shut down every "
   + "Simulator without the user's approval."
+if let queueWrapper {
+  guidance +=
+    " Builds, test runs, Simulators and other shared resources go through the host's resource "
+    + "queue: run heavy work as `\(queueWrapper) run --resource heavy --label '<what>' -- "
+    + "<command>`, take a Simulator with `--resource simulators --resource simulator:<UDID>`, "
+    + "and read `\(queueWrapper) status` for who runs and who waits (agent-harness "
+    + "references/resource-queue.md)."
+}
 if let found = leftoverState.value,
   found.currentPullRequest != nil || found.branches + found.worktrees > 0
 {

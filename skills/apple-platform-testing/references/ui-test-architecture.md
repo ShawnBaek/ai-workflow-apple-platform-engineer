@@ -285,7 +285,7 @@ only the app's first
 prompts; the system stores the answer. A notification-prompt test therefore
 needs a fresh install: uninstall the app before the run with
 `xcrun simctl uninstall <UDID> <bundle-id>`. Do that without asking only on a
-device this task created, which is task-owned under
+temporary device this task created under
 [destination reuse](../../xcodebuild/SKILL.md#choose-and-reuse-a-simulator-destination)
 step 3. On any existing device, including the user's active run destination,
 get the user's approval first, because uninstalling deletes the app's data.
@@ -296,8 +296,8 @@ the earlier answer; Apple's archived
 (last revised 2016) says iOS does not show that alert again unless the device
 is restored or the app has been uninstalled for at least a day. Do not keep
 uninstalling on an existing device, since each uninstall needs approval and
-deletes data: run the test on a new device that destination reuse lets the
-task create, or cover the flow through the seam. On macOS,
+deletes data: run the test on a temporary device, when destination reuse and
+the user allow creating one, or cover the flow through the seam. On macOS,
 `XCUIProtectedResource` has no notifications case either, so macOS tests get
 their notification answer through the seam.
 
