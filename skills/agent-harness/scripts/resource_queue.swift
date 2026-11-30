@@ -618,7 +618,9 @@ func status(_ options: Options) throws {
   let running = shown.filter(\.isRunning).sorted { $0.sequence < $1.sequence }
   let order = waiting(state, now: now).filter { ticket in shown.contains { $0.id == ticket.id } }
   if options.json {
-    let object: [String: Any] = [
+    // Not named `object`: that would shadow `object(_:in:now:)` inside its own initializer,
+    // which older compilers, such as the one CI type-checks with, reject.
+    let listing: [String: Any] = [
       "now": Int(now), "default_capacity": 1, "capacities": state.capacities,
       "running": running.map { object($0, in: state, now: now) },
       "waiting": order.map { object($0, in: state, now: now) },
@@ -630,7 +632,7 @@ func status(_ options: Options) throws {
       },
     ]
     let data = try JSONSerialization.data(
-      withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+      withJSONObject: listing, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
     emit(String(decoding: data, as: UTF8.self))
     return
   }
