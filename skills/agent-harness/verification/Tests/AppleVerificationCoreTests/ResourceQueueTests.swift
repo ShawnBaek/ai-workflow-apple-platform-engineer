@@ -42,6 +42,7 @@ private struct Queue {
     environment["APE_QUEUE_POLL_MS"] = "100"
     environment["APE_QUEUE_AGING_SECONDS"] = "0"
     environment["APE_QUEUE_SESSION"] = nil
+    environment["APE_QUEUE_ENFORCE"] = nil
     environment["CLAUDE_CODE_SESSION_ID"] = nil
     environment.merge(extra) { _, new in new }
   }
@@ -179,9 +180,12 @@ private struct Queue {
 @Test func aLeaseThatIsNotRenewedIsDroppedAndTheNextRequestRuns() throws {
   let queue = try Queue()
   defer { try? FileManager.default.removeItem(at: queue.home) }
-  let forgotten = try queue.acquire(["-r", "sketch", "--session", "a", "--ttl", "1s"])
+  let forgotten = try queue.acquire(["-r", "sketch", "--session", "a"])
   let next = try queue.acquire(["-r", "sketch", "--session", "b"])
   #expect(forgotten.running && !next.running)
+  // The lease is shortened only once the next request is queued, so the order above never
+  // depends on how fast this host starts a process.
+  #expect(try queue.call(["heartbeat", forgotten.id, "--ttl", "1s"]).exitCode == 0)
   let waited = try queue.call(["wait", next.id, "--timeout", "60s"])
   #expect(waited.exitCode == 0)
   #expect(waited.stdout.contains("\(next.id) running"))
@@ -202,6 +206,7 @@ private struct Queue {
   let queue = try Queue()
   defer { try? FileManager.default.removeItem(at: queue.home) }
   let doomed = try queue.start(["-r", "heavy", "--session", "a", "--", "/bin/sleep", "600"])
+  defer { doomed.terminate() }
   // Both the wrapper and its command are recorded once the command has started.
   try queue.eventually {
     ((try queue.status()["running"] as? [[String: Any]])?.first?["pids"] as? [Int])?.count == 2
@@ -221,19 +226,29 @@ private struct Queue {
   let queue = try Queue()
   defer { try? FileManager.default.removeItem(at: queue.home) }
   let log = queue.home.appendingPathComponent("log")
+  let gate = queue.home.appendingPathComponent("go")
+  // The first command holds the slot until the test opens the gate, so the second is queued
+  // behind it however slowly either process starts.
   func script(_ name: String, exit code: Int) -> String {
-    "echo \(name)-start >> '\(log.path)'; sleep 1; echo \(name)-end >> '\(log.path)'; exit \(code)"
+    "echo \(name)-start >> '\(log.path)'; while [ ! -f '\(gate.path)' ]; do sleep 0.1; done; "
+      + "echo \(name)-end >> '\(log.path)'; exit \(code)"
   }
   let first = try queue.start([
     "-r", "heavy", "--session", "a", "--", "/bin/sh", "-c", script("first", exit: 0),
   ])
+  defer { first.terminate() }
   try queue.eventually { try queue.ids("running").count == 1 }
-  let second = try queue.call(
-    ["run", "-r", "heavy", "--session", "b", "--", "/bin/sh", "-c", script("second", exit: 3)])
+  let second = try queue.start([
+    "-r", "heavy", "--session", "b", "--", "/bin/sh", "-c", script("second", exit: 3),
+  ])
+  defer { second.terminate() }
+  try queue.eventually { try queue.ids("waiting").count == 1 }
+  #expect(!FileManager.default.fileExists(atPath: gate.path))
+  try Data().write(to: gate)
   first.waitUntilExit()
+  second.waitUntilExit()
   #expect(first.terminationStatus == 0)
-  #expect(second.exitCode == 3)
-  #expect(second.stderr.contains("waiting position 1"))
+  #expect(second.terminationStatus == 3)
   let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map(String.init)
   #expect(lines == ["first-start", "first-end", "second-start", "second-end"])
   #expect(try queue.ids("running").isEmpty && queue.ids("waiting").isEmpty)
@@ -245,6 +260,41 @@ private struct Queue {
   #expect(!FileManager.default.fileExists(atPath: queue.home.appendingPathComponent("ran").path))
   #expect(try queue.ids("running") == [holder.id])
   #expect(try queue.ids("waiting").isEmpty)
+}
+
+@Test func aSessionNeverWaitsBehindItsOwnTicket() throws {
+  let queue = try Queue()
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let device = try queue.acquire(["-r", "simulators", "-r", "simulator:X", "--session", "me"])
+  let other = try queue.acquire(["-r", "simulators", "-r", "simulator:X", "--session", "other"])
+  #expect(device.running && !other.running)
+  // The owner's test run names the device it already holds: it waits for nothing it owns, and
+  // the other session's place in line for the device does not hold it back either.
+  let nested = try queue.call([
+    "run", "-r", "heavy", "-r", "simulators", "-r", "simulator:X", "--session", "me", "--wait",
+    "30s", "--", "/usr/bin/touch", "ran",
+  ])
+  #expect(nested.exitCode == 0)
+  #expect(FileManager.default.fileExists(atPath: queue.home.appendingPathComponent("ran").path))
+  // Another session's request for the same device still waits.
+  #expect(try queue.ids("running") == [device.id])
+  #expect(try queue.ids("waiting") == [other.id])
+}
+
+@Test func anUnreadableOrCorruptStateIsAnErrorNotAnEmptyQueue() throws {
+  let queue = try Queue()
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let holder = try queue.acquire(["-r", "heavy", "--session", "a"])
+  let state = queue.home.appendingPathComponent("queue/state.json")
+  try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: state.path)
+  let refused = try queue.call(["acquire", "-r", "heavy", "--session", "b"])
+  #expect(refused.exitCode == 73)
+  #expect(!refused.stdout.contains("running"))
+  try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: state.path)
+  #expect(try queue.ids("running") == [holder.id])
+
+  try Data("not a queue".utf8).write(to: state)
+  #expect(try queue.call(["acquire", "-r", "heavy", "--session", "b"]).exitCode == 73)
 }
 
 /// The status hook's decision before a Bash command, with this queue as the host's.
@@ -301,9 +351,16 @@ private func decision(_ command: String, session: String, queue: Queue) throws -
   #expect(
     try decision("\(wrapper) run -r simulator:X -- xcodebuild test", session: "me", queue: queue)
       .decision == "deny")
+  // Named through a variable, the wrapper still shows the command behind it.
+  #expect(
+    try decision(
+      "Q='\(queueScript.path)'; \"$Q\" run -r simulator:X -- xcodebuild test", session: "me",
+      queue: queue
+    ).decision == "deny")
   for command in [
     "\(wrapper) run --resource heavy --label mine -- xcodebuild -scheme App build",
     "\(wrapper) run -r heavy -r simulator:X -- xcodebuild test",
+    "Q='\(queueScript.path)'; \"$Q\" run -r heavy -- xcodebuild -scheme App build",
     "xcodebuild -version", "\(wrapper) status", "git commit -m 'xcodebuild flags'",
   ] {
     #expect(try decision(command, session: "me", queue: queue).decision != "deny", "\(command)")

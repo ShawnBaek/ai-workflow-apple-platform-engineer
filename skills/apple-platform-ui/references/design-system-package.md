@@ -14,7 +14,7 @@ Not every screen can be assembled from shared parts, and the rule does not ask f
 | Cards, badges, avatars, chips, progress and rating views | A one-off view such as a hero, an editor canvas or onboarding art |
 | Empty, loading and error states | Platform chrome: menus, toolbars' contents, window scenes |
 
-Apply it at the second use. A row, card or control that appears on a second screen moves into the package and both screens use it. A view used once stays in its feature, still built from the package's tokens. A bespoke screen is fine; a second hand-built copy of an existing row is not.
+Apply it at the second use. A row, card or control that appears on a second screen is built once and both screens use it: in the project's design-system package where it has one, or under the project's own convention for shared views. In a project with neither, the two screens share one view in their target, and the package is proposed once a second target or feature module needs it ([local packages](../../swift-package-manager/references/local-packages.md#decide-where-the-code-goes)). A view used once stays in its feature, still built from the package's tokens. A bespoke screen is fine; a second hand-built copy of an existing row is not.
 
 Do not migrate an existing app wholesale. Move a component when the task touches its second use, and report the other duplicates as follow-ups.
 
@@ -83,9 +83,9 @@ A screen then composes it and keeps its own knowledge of the model:
 
 ```swift
 List(notes) { note in
-  ListRow(title: note.title, subtitle: note.preview) {
-    Image(systemName: note.isPinned ? "pin.fill" : "note.text")
-  }
+  ListRow(
+    title: note.title, subtitle: note.preview,
+    leading: { Image(systemName: note.isPinned ? "pin.fill" : "note.text") })
 }
 ```
 

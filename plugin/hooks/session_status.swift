@@ -764,12 +764,19 @@ func simpleCommands(_ command: String) -> [SimpleCommand] {
       } else if name == "resource-queue.sh"
         || shells.contains(name)
           && second == "resource-queue.sh"
+        || first.hasPrefix("$")
       {
         // `resource-queue.sh run <options> -- <command>` runs the command in its turn; any
-        // other subcommand is the queue itself.
-        let rest = Array(words.dropFirst(name == "resource-queue.sh" ? 1 : 2))
+        // other subcommand is the queue itself. The wrapper may be named through a variable
+        // (`"$Q" run --resource heavy -- <command>`), which counts only with a resource option,
+        // so the command behind it is still read.
+        let viaShell = shells.contains(name) && second == "resource-queue.sh"
+        let rest = Array(words.dropFirst(viaShell ? 2 : 1))
         guard rest.first == "run", let separator = rest.firstIndex(of: "--") else { break }
         let options = rest[..<separator]
+        guard
+          !first.hasPrefix("$") || options.contains(where: { ["--resource", "-r"].contains($0) })
+        else { break }
         queued =
           (queued ?? [])
           + options.indices.filter { ["--resource", "-r"].contains(options[$0]) }

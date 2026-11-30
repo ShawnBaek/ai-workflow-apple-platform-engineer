@@ -19,7 +19,8 @@ Q=<agent-harness skill folder>/scripts/resource-queue.sh
 Use `run` for anything that is one command, such as a build, a test run or an archive. It queues the request, waits for its turn, runs the command and releases the request when the command ends, whether it passed, failed or was stopped.
 
 ```sh
-"$Q" run --resource heavy --label "MyApp unit tests" -- \
+"$Q" run --resource heavy --resource simulators --resource simulator:<UDID> \
+  --label "MyApp unit tests" -- \
   xcodebuild test -scheme MyApp -destination id=<UDID> -parallel-testing-enabled NO
 ```
 
@@ -41,7 +42,7 @@ Use these when the work is not one command: a Simulator used across several tool
 "$Q" release q-1a2b3c4d             # as soon as the last step ends, on failure too
 ```
 
-An `acquire` request has a lease (`--ttl`, 15 minutes by default, at most 24 hours) counted from its last `acquire`, `wait` or `heartbeat`, whether it is waiting or running. Renew it while the work goes on. Record the ticket with the task's other owned items and release it before ending the turn or waiting for the user.
+An `acquire` request has a lease (`--ttl`, 15 minutes by default, at most 24 hours) counted from its last `acquire`, `wait` or `heartbeat`, whether it is waiting or running. Renew it while the work goes on, and set `--ttl` longer than the longest single step, such as one Xcode MCP test call, because a session cannot renew in the middle of a call. A client that does not export `CLAUDE_CODE_SESSION_ID` passes the same `--session <id>` (or sets `APE_QUEUE_SESSION`) on every call, so `release` recognizes the ticket's owner. Record the ticket with the task's other owned items and release it before ending the turn or waiting for the user.
 
 ## Name the resources
 
@@ -59,7 +60,7 @@ A request names every resource its step needs, and nothing more: a waiting reque
 | `archive:<bundle id>` | Archiving and uploading one app, so build numbers and uploads stay in order | 1 |
 | `coresimulator-registry` | Runtime-wide Simulator work: runtime install, registry repair | 1 |
 
-A test run on a Simulator names three keys: `heavy`, `simulators` and `simulator:<UDID>`. A build for the same device names only `heavy`, because the build does not boot it. Another key of the same shape (`kind` or `kind:value`) works for anything else sessions must not do at once.
+A test run on a Simulator names three keys: `heavy`, `simulators` and `simulator:<UDID>`. A build for the same device names only `heavy`, because the build does not boot it. A key the session already holds in a running request counts as free for that session: after `acquire` on a device, a `run` that names the device again waits only for `heavy`, never behind the session's own ticket. Another key of the same shape (`kind` or `kind:value`) works for anything else sessions must not do at once.
 
 ## Choose the priority
 
@@ -104,6 +105,8 @@ Every command first drops the requests whose owner is gone, then grants what bec
 | --- | --- | --- |
 | `run`, waiting or running | Neither the wrapper nor its command is alive (pid and start time) | `waiter_exited`, `owner_exited` |
 | `acquire`, waiting or running | Its lease ran out with no `wait` or `heartbeat` | `waiter_expired`, `lease_expired` |
+| `run`, waiting | It was stopped by a signal, or its `--wait` ran out | `cancelled`, `wait_timeout` |
+| Any | Another session removed it with `release --force` | `force_released` |
 
 A dropped request does not prove the resource is clean: a killed test run can leave a Simulator booted with its app running. The next owner checks the resource's state before using it, as the [standalone ownership check](project-customization.md#standalone-ownership-check) describes.
 
@@ -118,6 +121,6 @@ A dropped request does not prove the resource is clean: a killed test run can le
 
 ## With the Claude Code plugin
 
-The session status adds a `Resource queue:` line while requests exist, and its guidance names the wrapper's path. Before a Bash tool call, the status hook reads the queue: while another session holds or waits for `heavy`, an `xcodebuild` build or test, `swift build`, `swift test` or gate script that is not wrapped in `run --resource heavy` is denied with the command to run instead. Nothing is denied while the queue is empty or unreadable, or once this session holds `heavy` itself. The hook cannot wrap an Xcode MCP build or test tool, so `acquire` `heavy` before calling one. `APE_QUEUE_ENFORCE=0` in the environment Claude Code starts with turns the check off; that is the user's switch, not a per-command option.
+The session status adds a `Resource queue:` line while requests exist, and its guidance names the wrapper's path. Before a Bash tool call, the status hook reads the queue: while another session holds or waits for `heavy`, an `xcodebuild` build or test, `swift build`, `swift test` or gate script that is not wrapped in `run --resource heavy` is denied with the command to run instead. Nothing is denied while the queue is empty or unreadable, or once this session holds `heavy` itself. The hook reads the command behind the wrapper whether the wrapper is written by its path or through a variable such as `"$Q"`, so the deadline, overload and Simulator checks still apply to a queued command. The hook cannot wrap an Xcode MCP build or test tool, so `acquire` `heavy` before calling one. `APE_QUEUE_ENFORCE=0` in the environment Claude Code starts with turns the check off; that is the user's switch, not a per-command option.
 
 Environment: `APE_QUEUE_HOME` moves the state (default `~/Library/Application Support/apple-platform-engineer/resource-queue`), `APE_QUEUE_SESSION` and `APE_QUEUE_CLIENT` (or `--session` and `--client`) name the owner when the client does not export `CLAUDE_CODE_SESSION_ID`, and `APE_QUEUE_AGING_SECONDS` changes the 15-minute aging step (0 turns it off).

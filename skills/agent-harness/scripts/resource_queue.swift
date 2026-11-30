@@ -20,7 +20,9 @@ import Foundation
 // `~/Library/Application Support/apple-platform-engineer/resource-queue`) holds every request,
 // changed only while holding an exclusive `flock` on the file beside it. A request names one or
 // more resource keys and is granted when each key has a free slot (one per key unless `capacity`
-// says otherwise) and no request ahead of it wants any of the same keys. Requests are ordered by
+// says otherwise) and no request ahead of it wants any of the same keys. A key the same session
+// already holds in a running request counts as free for that session, so a session never waits
+// behind itself. Requests are ordered by
 // priority (`urgent`, `high`, `normal`, `low`), then by arrival; a `normal` or `low` request
 // rises one level for every `APE_QUEUE_AGING_SECONDS` (900) it waits, up to `high`, so it cannot
 // starve.
@@ -35,8 +37,9 @@ import Foundation
 // Simulators in use (`simulators`) it should carry at once; `--apply` stores them as capacities.
 //
 // Exit status: 0 done; 64 usage; 69 no such ticket; 73 the state cannot be read or written;
-// 75 still waiting at the timeout, or the state lock stayed busy; 77 another session's ticket.
-// `run` returns its command's own status once the command has started.
+// 75 still waiting at the timeout, the state lock stayed busy, or the queue is full; 77 another
+// session's ticket. `run` returns its command's own status once the command has started, or 127
+// when it cannot start; the wrapper script exits 125 when it cannot compile this file.
 //
 // Limits: the queue is cooperative. It orders the sessions that use it and cannot see work
 // started without it. A `run` wrapper killed with SIGKILL keeps its ticket until its command
@@ -275,23 +278,33 @@ func grant(_ state: inout QueueState, now: Double) {
   }
   var held = Set<String>()
   for ticket in waiting(state, now: now) {
-    let free = ticket.resources.allSatisfy {
+    let needed = stillNeeded(by: ticket, in: state)
+    let free = needed.allSatisfy {
       !held.contains($0) && inUse[$0, default: 0] < capacity(of: $0, in: state)
     }
     guard free, let index = state.tickets.firstIndex(where: { $0.id == ticket.id }) else {
-      held.formUnion(ticket.resources)
+      held.formUnion(needed)
       continue
     }
     state.tickets[index].grantedAt = now
     for resource in ticket.resources { inUse[resource, default: 0] += 1 }
-    record("granted", state.tickets[index], in: &state, now: now)
   }
+}
+
+/// The resources a waiting request still has to wait for: those it names, less the ones its own
+/// session already holds in a running request. Without this a session that holds a Simulator and
+/// then queues a test run naming it would wait behind itself.
+func stillNeeded(by ticket: Ticket, in state: QueueState) -> [String] {
+  let own = Set(
+    state.tickets.filter { $0.isRunning && $0.session == ticket.session && $0.id != ticket.id }
+      .flatMap(\.resources))
+  return ticket.resources.filter { !own.contains($0) }
 }
 
 /// The requests a waiting one is behind: those running on a resource it names, then the waiting
 /// ones ahead of it that name one too.
 func ahead(of ticket: Ticket, in state: QueueState, now: Double) -> [Ticket] {
-  let wanted = Set(ticket.resources)
+  let wanted = Set(stillNeeded(by: ticket, in: state))
   let running = state.tickets.filter { $0.isRunning && !wanted.isDisjoint(with: $0.resources) }
   let order = waiting(state, now: now)
   let earlier = order.prefix { $0.id != ticket.id }.filter {
@@ -340,7 +353,17 @@ func withState<Result>(_ body: (inout QueueState, Double) throws -> Result) thro
   defer { flock(descriptor, LOCK_UN) }
 
   var state = QueueState()
-  let before = try? Data(contentsOf: stateFile)
+  var before: Data?
+  if FileManager.default.fileExists(atPath: stateFile.path) {
+    // Only a missing file is an empty queue. An unreadable one may hold live requests, and
+    // starting from nothing would hand their slots out a second time.
+    do {
+      before = try Data(contentsOf: stateFile)
+    } catch {
+      throw Failure(
+        code: 73, message: "cannot read \(stateFile.path): \(error.localizedDescription)")
+    }
+  }
   if let before {
     do {
       state = try JSONDecoder().decode(QueueState.self, from: before)
@@ -461,7 +484,6 @@ func newTicket(
     cwd: FileManager.default.currentDirectoryPath, enqueuedAt: now, grantedAt: nil,
     heartbeatAt: now, ttl: options.ttl, processes: processes)
   state.tickets.append(ticket)
-  record("enqueued", ticket, in: &state, now: now)
   return ticket
 }
 
@@ -599,7 +621,7 @@ func status(_ options: Options) throws {
   }
   let limits = state.capacities.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }
   emit("CAPACITY  " + (limits + ["every other resource 1"]).joined(separator: ", "))
-  let dropped = state.recent.filter { !["enqueued", "granted", "released"].contains($0.kind) }
+  let dropped = state.recent.filter { $0.kind != "released" }
   if !dropped.isEmpty {
     emit("RECENTLY DROPPED")
     let formatter = DateFormatter()
@@ -848,7 +870,11 @@ func main(_ arguments: [String]) throws -> Int32 {
         throw Failure(
           code: 77,
           message: "\(id) belongs to \(who(ticket)), not \(options.client):\(options.session). "
-            + "Ask that session to release it; --force needs the user's approval.")
+            + (options.session.hasPrefix("pid-")
+              ? "This call named no session: pass the --session the ticket was acquired with, "
+                + "or set APE_QUEUE_SESSION. "
+              : "Ask that session to release it. ")
+            + "--force needs the user's approval.")
       }
       state.tickets.remove(at: index)
       record(
@@ -878,7 +904,7 @@ func main(_ arguments: [String]) throws -> Int32 {
     try host(options)
   case "prune":
     let dropped = try withState { state, now in
-      state.recent.filter { $0.at == now && !["granted"].contains($0.kind) }
+      state.recent.filter { $0.at == now }
     }
     emit(
       dropped.isEmpty
