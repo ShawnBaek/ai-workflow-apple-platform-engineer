@@ -76,7 +76,10 @@ artifact, group, compliance, signing, or permission drift blocks the run.
    [distribution exception](../xcode-project-workflow/references/xcode-selection.md#distribution-exception)
    of `xcode-project-workflow`.
 3. Run the smallest supported App Store Connect operation with explicit app and
-   account/profile flags where available.
+   account/profile flags where available. When the public API does not support
+   the operation (for example a capability it rejects), use the client's
+   web-session commands with the cached session before any browser sign-in; see
+   [web-session workflows](references/web-session-workflows.md).
 4. Prefer structured output for identifiers/state; do not parse a decorative
    table for automation.
 5. Observe async state with bounded polling or a product wait/monitor mechanism.
