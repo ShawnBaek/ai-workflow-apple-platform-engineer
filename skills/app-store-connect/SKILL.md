@@ -48,6 +48,8 @@ Do not collapse these into a single “release” permission:
 - upload/replace app preview videos or change their poster frames;
 - create/change bundle IDs, capabilities, certificates, or profiles;
 - trigger an Xcode Cloud workflow;
+- deploy a CloudKit development schema to production (`asc cloudkit schema
+  deploy`; it cannot be undone);
 - run submission preflight;
 - submit for App Review.
 
@@ -88,6 +90,10 @@ For App Store screenshots and preview videos, route listing preparation and
 current-build verification through `app-store-screenshots`; `screenshot` owns raw
 capture/privacy mechanics. Return here for the exact authorized upload/readback.
 For CI credentials and protected environments, use `cicd`.
+For a CloudKit schema deploy, follow the dry-run, approval and readback steps in
+`core-data`'s [schema lifecycle](../core-data/migrations.md#7-cloudkit-mirrored-stores);
+it uses the CloudKit Console web session, not the App Store Connect API key, and
+needs the container identifier and team confirmed by the account gate first.
 For Apple Ads campaigns, paid keywords, bids, budgets, attribution, or reporting,
 route through `apple-ads`. App Store metadata keywords and paid Apple Ads keywords
 are different surfaces with separate account guards and mutation approvals.

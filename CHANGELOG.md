@@ -4,6 +4,10 @@ Notable changes to Apple Platform Engineer, in the format of [Keep a Changelog](
 
 ## [Unreleased]
 
+### Changed
+
+- **CloudKit schema deploys can run from `asc`** (`core-data`, `app-store-connect`). The schema lifecycle told the developer to deploy the development schema to production in CloudKit Console. asc 7.14.0 added `asc cloudkit schema deploy`, which fetches Apple's development-to-production diff, refuses removals and type changes, and verifies production afterwards. The lifecycle now runs `--dry-run`, shows the plan for approval, deploys with `--confirm` and keeps the receipt; CloudKit Console stays the fallback. `app-store-connect` lists the deploy as its own approved action.
+
 ## [2.5] - 2026-11-30
 
 Sessions on one Mac now take builds, test runs and Simulators in turn through a priority queue, Simulators become a small shared pool under their default names, and the collection gains rules for sharing code through local packages, a design-system package, multi-platform structure and Android with Skip.
