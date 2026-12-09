@@ -6,6 +6,7 @@ Notable changes to Apple Platform Engineer, in the format of [Keep a Changelog](
 
 ### Changed
 
+- **Field lessons for live model evaluations** (`apple-ai-evaluation`). A new [reference](skills/apple-ai-evaluation/references/field-lessons.md) records what one on-device prompt evaluation on the `Evaluations` framework found: the iOS Simulator cannot run the on-device model, so live runs go to a Mac destination; production fallbacks score errors as answers unless the subject throws; a reason-first field exposed an ambiguous 12-hour time and a strong first-item bias that answering by name fixed; code guards need a separate model-only metric; and per-group metrics need a custom evaluator because the builder has no loops.
 - **CloudKit schema deploys can run from `asc`** (`core-data`, `app-store-connect`). The schema lifecycle told the developer to deploy the development schema to production in CloudKit Console. asc 7.14.0 added `asc cloudkit schema deploy`, which fetches Apple's development-to-production diff, refuses removals and type changes, and verifies production afterwards. The lifecycle now runs `--dry-run`, shows the plan for approval, deploys with `--confirm` and keeps the receipt; CloudKit Console stays the fallback. `app-store-connect` lists the deploy as its own approved action.
 
 ## [2.5] - 2026-11-30

@@ -22,7 +22,8 @@ Keep tuning examples separate from held-out acceptance examples. Do not tune aga
 1. Follow `xcode-project-workflow` for project actions and resolve API availability. The evaluation host/destination can have a different OS requirement from the shipping app. Keep the newer evaluation framework in the appropriate test/tool target; never raise the app minimum merely to use it.
 2. On a compatible SDK/destination, use Apple's `Evaluations` framework and Swift Testing integration. Define the subject, samples, metrics/evaluators, and aggregation; inspect the evaluation report. [Meet Evaluations, WWDC26](https://developer.apple.com/videos/play/wwdc2026/298/), [Evaluation API](https://developer.apple.com/documentation/evaluations/evaluation).
 3. If unavailable, use a small Swift test/helper with Codable fixtures and structured results, or report the unsupported live evaluation. Do not recreate Evaluations as a framework, add Python, or invent unsupported APIs.
-4. Run model/service evaluations below the UI where possible. Use the real app for interaction and fallback acceptance. Add XCUITest only for a critical interaction that cannot be adequately checked through existing coverage or a focused runtime exercise.
+4. Run a live on-device model where it runs: the iOS Simulator cannot, and an error scored as an answer looks like a result. The [field lessons](references/field-lessons.md) cover the host, failure counting, position bias, guards and per-group metrics.
+5. Run model/service evaluations below the UI where possible. Use the real app for interaction and fallback acceptance. Add XCUITest only for a critical interaction that cannot be adequately checked through existing coverage or a focused runtime exercise.
 
 ## Grade the right thing
 
