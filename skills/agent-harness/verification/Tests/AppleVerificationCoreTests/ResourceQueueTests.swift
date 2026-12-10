@@ -44,6 +44,9 @@ private struct Queue {
     environment["APE_QUEUE_SESSION"] = nil
     environment["APE_QUEUE_ENFORCE"] = nil
     environment["CLAUDE_CODE_SESSION_ID"] = nil
+    // The host's own builds and memory pressure stay out unless a test brings its own.
+    environment["APE_QUEUE_WATCH"] = ""
+    environment["APE_QUEUE_HOLD_BACK"] = "0"
     environment.merge(extra) { _, new in new }
   }
 
@@ -660,4 +663,132 @@ private func decision(_ command: String, session: String, queue: Queue) throws -
 
   #expect(try queue.call(["release", other.id, "--session", "other"]).exitCode == 0)
   #expect(try decision("swift build", session: "me", queue: queue).decision != "deny")
+}
+
+/// A program named `name` that sleeps until it is stopped, so the queue sees a process of that
+/// name, such as a stand-in for xcodebuild. Compiled rather than copied: macOS stops a copy of a
+/// system binary run from another folder.
+private func standInProgram(_ name: String, in queue: Queue) throws -> URL {
+  let program = queue.home.appendingPathComponent(name)
+  let source = queue.home.appendingPathComponent("\(name).c")
+  try "#include <unistd.h>\nint main(void) { sleep(600); return 0; }\n".write(
+    to: source, atomically: true, encoding: .utf8)
+  let built = try HarnessRuntime.run(
+    executable: "/usr/bin/xcrun", arguments: ["clang", source.path, "-o", program.path],
+    timeout: 300)
+  try #require(built.exitCode == 0, "\(built.stderr)")
+  return program
+}
+
+private func standIn(_ program: URL, destination: String) throws -> Process {
+  let process = Process()
+  process.executableURL = program
+  process.arguments = ["-destination", destination]
+  process.standardOutput = FileHandle.nullDevice
+  process.standardError = FileHandle.nullDevice
+  try process.run()
+  return process
+}
+
+@Test func aBuildNoRequestStartedTakesAHeavySlotAndItsSimulator() throws {
+  var queue = try Queue(["APE_QUEUE_WATCH": "apefakebuild"])
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let device = "AAAAAAAA-0000-4000-8000-000000000001"
+  let program = try standInProgram("apefakebuild", in: queue)
+  let build = try standIn(program, destination: "platform=iOS Simulator,id=\(device)")
+  defer { build.terminate() }
+  try queue.eventually {
+    (try queue.status()["outside"] as? [[String: Any]] ?? []).contains {
+      $0["pid"] as? Int == Int(build.processIdentifier)
+    }
+  }
+  let outside = try #require((try queue.status()["outside"] as? [[String: Any]])?.first)
+  #expect(outside["counted"] as? Bool == true)
+  #expect(outside["simulators"] as? [String] == ["simulator:" + device.lowercased()])
+
+  // The build holds the one `heavy` slot and its device; other devices stay free.
+  let heavy = try queue.acquire(["-r", "heavy", "--session", "a"])
+  let sameDevice = try queue.acquire(["-r", "simulator:\(device)", "--session", "b"])
+  let otherDevice = try queue.acquire(["-r", "simulator:BBBB", "--session", "c"])
+  #expect(!heavy.running && !sameDevice.running && otherDevice.running)
+  let waiting = try #require(try queue.status()["waiting"] as? [[String: Any]])
+  #expect(waiting.first?["outside"] as? [Int] == [Int(build.processIdentifier)])
+  let said = try queue.call(["wait", heavy.id, "--session", "a", "--timeout", "1s"])
+  #expect(said.exitCode == 75)
+  #expect(said.stdout.contains("outside the queue (apefakebuild pid \(build.processIdentifier))"))
+
+  // One that ran past the limit is shown but no longer counted.
+  queue.environment["APE_QUEUE_OUTSIDE_MAX_SECONDS"] = "1"
+  sleep(2)
+  #expect(try queue.ids("running").contains(heavy.id))
+  #expect(try queue.ids("running").contains(sameDevice.id))
+  queue.environment["APE_QUEUE_OUTSIDE_MAX_SECONDS"] = nil
+
+  // A running `heavy` request without a process may be the one running it: with two slots, a
+  // second request still gets the other.
+  #expect(try queue.call(["capacity", "heavy", "2"]).exitCode == 0)
+  let second = try queue.acquire(["-r", "heavy", "--session", "d"])
+  #expect(second.running)
+
+  // What a request's own command starts is inside the queue, not outside it.
+  #expect(try queue.call(["release", second.id, "--session", "d"]).exitCode == 0)
+  let wrapped = try queue.start(["-r", "heavy", "--session", "e", "--", program.path])
+  defer { wrapped.terminate() }
+  try queue.eventually {
+    try queue.ids("running").count == 4
+  }
+  sleep(1)
+  #expect((try queue.status()["outside"] as? [[String: Any]])?.count == 1)
+}
+
+@Test func aStrainedMacHoldsBackNormalWorkButNeverLeavesItIdle() throws {
+  var queue = try Queue(["APE_QUEUE_HOLD_BACK": "1", "APE_QUEUE_MEMORY_PRESSURE": "critical"])
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  // Nothing runs yet, so the first job starts however strained the Mac is.
+  let first = try queue.acquire(["-r", "simulator:A", "--session", "a"])
+  #expect(first.running)
+  let normal = try queue.acquire(["-r", "simulator:B", "--session", "b"])
+  let high = try queue.acquire(["-r", "simulator:C", "--session", "c", "-p", "high"])
+  let sketch = try queue.acquire(["-r", "sketch", "--session", "d"])
+  let nested = try queue.acquire(["-r", "simulator:E", "--session", "a", "--in", first.id])
+  #expect(!normal.running)
+  #expect(high.running && sketch.running && nested.running)
+  let waiting = try #require(try queue.status()["waiting"] as? [[String: Any]])
+  #expect(waiting.first?["held_back"] as? String == "memory pressure critical")
+  #expect(try queue.status()["held_back"] as? String == "memory pressure critical")
+
+  // Warning pressure holds back only when asked for; critical thermal state always does.
+  queue.environment["APE_QUEUE_MEMORY_PRESSURE"] = "warning"
+  queue.environment["APE_QUEUE_THERMAL"] = "serious"
+  #expect(!(try queue.ids("running").contains(normal.id)))
+  queue.environment["APE_QUEUE_THERMAL"] = "nominal"
+  queue.environment["APE_QUEUE_HOLD_BACK"] = "warning"
+  #expect(!(try queue.ids("running").contains(normal.id)))
+  queue.environment["APE_QUEUE_HOLD_BACK"] = "1"
+  #expect(try queue.ids("running").contains(normal.id))
+}
+
+@Test func runTakesTheSimulatorItsXcodebuildDestinationNames() throws {
+  let queue = try Queue()
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let device = "CCCCCCCC-0000-4000-8000-000000000002"
+  let holder = try queue.acquire(["-r", "simulator:\(device)", "--session", "a"])
+  #expect(holder.running)
+  let command = [
+    "--", "/bin/sh", "-c", "exit 0", "xcodebuild", "-destination",
+    "platform=iOS Simulator,id=\(device)",
+  ]
+  // The device is taken, so the build waits for it although it named only `heavy`.
+  let waited = try queue.call(["run", "-r", "heavy", "--session", "b", "--wait", "1s"] + command)
+  #expect(waited.exitCode == 75)
+  #expect(waited.stderr.contains("also takes simulator:\(device.lowercased()) and simulators"))
+  let unchecked = try queue.call(
+    ["run", "-r", "heavy", "--session", "b", "--no-auto-sim"] + command)
+  #expect(unchecked.exitCode == 0)
+  let byName = try queue.call([
+    "run", "-r", "heavy", "--session", "b", "--", "/bin/sh", "-c", "exit 0", "xcodebuild",
+    "-destination", "platform=iOS Simulator,name=iPhone 17",
+  ])
+  #expect(byName.exitCode == 0)
+  #expect(byName.stderr.contains("names its device by name"))
 }

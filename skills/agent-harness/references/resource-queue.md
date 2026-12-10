@@ -24,6 +24,7 @@ Use `run` for anything that is one command, such as a build, a test run or an ar
   xcodebuild test -scheme MyApp -destination id=<UDID> -parallel-testing-enabled NO
 ```
 
+- For an `xcodebuild` command whose `-destination` names a device by `id=<UDID>`, `run` also takes `simulator:<UDID>` and `simulators` and says so; `--no-auto-sim` turns that off. A destination that names its device only by `name=` gets a note to add `--resource simulator:<UDID>` from [`pool`](#see-the-pool-pool).
 - `run` waits at most `--wait` (30 minutes by default) and exits 75 without running anything when its turn has not come by then.
 - Once the command starts, `run` returns the command's own exit status.
 - In the background, bound the command as well: `"$Q" run ... -- <plugin>/hooks/deadline.sh 30m -- <command>`. The queue bounds the wait and the [deadline wrapper](host-resources.md) bounds the work.
@@ -89,6 +90,14 @@ An `urgent` request does not only go to the front of the line. When every slot o
 
 Queue with `--no-preempt` only for a step that cannot stop partway without harm, such as an App Store upload, an archive export or a migration. Do not use it to keep a slot for convenience. A preempted command is not resumed: it ran partway, so check what it left, such as a booted Simulator, a half-written DerivedData folder or a partial export, before running it again.
 
+## Builds outside the queue and a strained Mac
+
+Every pass over the queue also reads the Mac, so work that bypassed the queue and a Mac out of room slow the queue down instead of piling more on.
+
+- **Watched processes no request started.** An `xcodebuild` process (`APE_QUEUE_WATCH`, comma separated; empty turns the look off) whose parent chain reaches no request's process takes one `heavy` slot, and the Simulator its `-destination id=` names when no request holds that device. A running `heavy` request without a process, an `acquire` holder that may be running that very build, cancels one of them, so a holder's own build is not counted twice. `status` lists them under `OUTSIDE THE QUEUE`, `status --brief` and the session status line add `N outside the queue`, a waiting request names them among what it is behind, and [`pool`](#see-the-pool-pool) marks their device `used outside the queue`. They come from the user's Terminal, Appium or another tool; builds inside Xcode.app run as other processes and stay unseen.
+- **Likely stuck.** One running longer than `APE_QUEUE_OUTSIDE_MAX_SECONDS` (2 hours) is still listed, marked `not counted: ... may be stuck`, and takes no slot. Ending it is the user's call: name its pid and command.
+- **Hold back on a strained Mac.** While memory pressure is critical or the thermal state is serious or critical, a waiting `normal` or `low` request for `heavy` or a Simulator is held back as long as something already runs on those keys, so a strained Mac still runs one job, never none. `urgent`, `high` and nested requests pass, and aging lifts a held request to `high` after `APE_QUEUE_AGING_SECONDS`. `status` prints `HOLDING BACK` with the reason and the request shows `held back: <reason>`. Many Macs sit at warning pressure under Simulator load with memory to spare, so warning holds back only with `APE_QUEUE_HOLD_BACK=warning`; `APE_QUEUE_HOLD_BACK=0` turns the hold off.
+
 ## Size the host and the Simulator pool
 
 `"$Q" host` reads the Mac's cores and memory and recommends how much runs at once. `"$Q" host --apply` stores the recommendation and `"$Q" capacity <key> <slots>` sets one value by hand. Both change host policy, so they need the user's approval. Until then every key has one slot.
@@ -121,6 +130,7 @@ Read it before choosing a device ([destination reuse](../../xcodebuild/SKILL.md#
 | --- | --- | --- |
 | `second <type> on <runtime>` | More than one device of one type on one runtime | Use the one that is free or already booted; propose removing the extras to the user, naming each UDID. |
 | `named for a task` | The name is not the device type's own name, such as `agent-checkout iPhone 17 Pro` | Reuse it like any other pooled device; renaming or deleting it is the user's call. |
+| `used outside the queue by xcodebuild pid <pid>` | A build no request started names this device in its `-destination` | Use another device; the build holds this one until it ends. |
 | `booted, no request holds it` | Booted while no session holds its ticket: the user's own run, a session that bypassed the queue, or a leftover | Take its ticket before using it; never shut it down unless this task booted it. |
 
 The header compares the booted count with the `simulators` capacity, so `more booted than the pool carries` is the cue to reuse a booted device rather than boot another.
@@ -145,7 +155,7 @@ A dropped request does not prove the resource is clean: a killed test run can le
 
 ## What the queue does not do
 
-- It is cooperative. It orders the sessions that use it and cannot see a build started without it, the user's own Xcode builds, or another Mac. Keep running the standalone ownership check.
+- It is cooperative. It orders the sessions that use it and sees work started without it only as [watched processes](#builds-outside-the-queue-and-a-strained-mac): builds inside Xcode.app, other tools and other Macs stay unseen. Keep running the standalone ownership check.
 - A `run` wrapper stopped with SIGKILL keeps its ticket until its command has ended too.
 - It does not start, pause or wake sessions. A session that was told to wait calls `wait` again or uses `run`, which waits by itself. A holder asked to make way learns it only at its next `heartbeat`, `wait` or session status line; a `run` command is stopped by its wrapper, which signals the command's whole process group, so the tools a script started stop with it. A step nested in the holder gets no notice of its own: it goes with its parent.
 - Preemption between the moment a `run` request is taken back and the moment its wrapper stops the command can overlap for about a second (`APE_QUEUE_POLL_MS`) plus the command's own shutdown.
@@ -155,4 +165,4 @@ A dropped request does not prove the resource is clean: a killed test run can le
 
 The session status adds a `Resource queue:` line while requests exist, and its guidance names the wrapper's path. Before a Bash tool call, the status hook reads the queue: while another session holds or waits for `heavy`, an `xcodebuild` build or test, `swift build`, `swift test` or gate script that is not wrapped in `run --resource heavy` is denied with the command to run instead. Nothing is denied while the queue is empty or unreadable, or once this session holds `heavy` itself. The hook reads the command behind the wrapper whether the wrapper is written by its path or through a variable such as `"$Q"`, so the deadline, overload and Simulator checks still apply to a queued command. The hook cannot wrap an Xcode MCP build or test tool, so `acquire` `heavy` before calling one. `APE_QUEUE_ENFORCE=0` in the environment Claude Code starts with turns the check off; that is the user's switch, not a per-command option.
 
-Environment: `APE_QUEUE_HOME` moves the state (default `~/Library/Application Support/apple-platform-engineer/resource-queue`), `APE_QUEUE_SESSION` and `APE_QUEUE_CLIENT` (or `--session` and `--client`) name the owner when the client does not export `CLAUDE_CODE_SESSION_ID`, `APE_QUEUE_AGING_SECONDS` changes the 15-minute aging step (0 turns it off), and `APE_QUEUE_PREEMPT_SECONDS` changes the 120 seconds a holder has to make way for an `urgent` request, and `APE_QUEUE_SIMCTL_SECONDS` bounds the `simctl` listing `pool` reads.
+Environment: `APE_QUEUE_HOME` moves the state (default `~/Library/Application Support/apple-platform-engineer/resource-queue`), `APE_QUEUE_SESSION` and `APE_QUEUE_CLIENT` (or `--session` and `--client`) name the owner when the client does not export `CLAUDE_CODE_SESSION_ID`, `APE_QUEUE_AGING_SECONDS` changes the 15-minute aging step (0 turns it off), and `APE_QUEUE_PREEMPT_SECONDS` changes the 120 seconds a holder has to make way for an `urgent` request, `APE_QUEUE_SIMCTL_SECONDS` bounds the `simctl` listing `pool` reads, `APE_QUEUE_WATCH` and `APE_QUEUE_OUTSIDE_MAX_SECONDS` choose and bound the [watched processes](#builds-outside-the-queue-and-a-strained-mac), and `APE_QUEUE_HOLD_BACK` (`0`, default, or `warning`) sets the hold on a strained Mac.

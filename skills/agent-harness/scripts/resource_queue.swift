@@ -6,7 +6,7 @@ import Foundation
 //
 //   resource-queue.sh run --resource <key> [--resource <key>...] [--priority <level>]
 //                         [--label <text>] [--wait <duration>] [--in <ticket>]
-//                         [--no-preempt] -- <command> [arguments...]
+//                         [--no-preempt] [--no-auto-sim] -- <command> [arguments...]
 //   resource-queue.sh acquire --resource <key>... [--priority <level>] [--label <text>]
 //                             [--ttl <duration>] [--in <ticket>] [--no-preempt]
 //   resource-queue.sh wait <ticket> [--timeout <duration>]
@@ -41,6 +41,19 @@ import Foundation
 // and any `urgent` or `high` one, is never asked. The ask lapses when the `urgent` request no
 // longer needs the slot.
 //
+// Outside the queue: every pass also reads the Mac. A watched process (`APE_QUEUE_WATCH`, default
+// `xcodebuild`) that no request's process started takes a `heavy` slot, less one for each running
+// `heavy` request without a process (an `acquire` holder may run it), and the Simulator its
+// `-destination id=` names when no request holds that device. One running longer than
+// `APE_QUEUE_OUTSIDE_MAX_SECONDS` (2h) is shown but not counted, as likely stuck. While memory
+// pressure is critical (`APE_QUEUE_HOLD_BACK=warning`: warning too) or the thermal state is
+// serious, a waiting `normal` or `low`
+// request for `heavy` or a Simulator is held back as long as something already runs on those keys;
+// aging lifts it to `high` and past the hold. `APE_QUEUE_HOLD_BACK=0` turns the hold off.
+//
+// `run` reads an xcodebuild command's `-destination id=<UDID>` and also takes
+// `simulator:<UDID>` and `simulators`, unless `--no-auto-sim`.
+//
 // Every command first drops the requests whose owner is gone, then grants what became free:
 //   - a `run` request lives while its wrapper or its command is alive (pid and start time);
 //   - an `acquire` request lives until `--ttl` (15m) after its last `acquire`, `wait` or
@@ -62,9 +75,9 @@ import Foundation
 // another session's ticket. `run` returns its command's own status once the command has started, or 127
 // when it cannot start; the wrapper script exits 125 when it cannot compile this file.
 //
-// Limits: the queue is cooperative. It orders the sessions that use it and cannot see work
-// started without it. A `run` wrapper killed with SIGKILL keeps its ticket until its command
-// ends too.
+// Limits: the queue is cooperative. It orders the sessions that use it and sees work started
+// without it only as watched processes: builds inside Xcode.app, other tools and other Macs stay
+// unseen. A `run` wrapper killed with SIGKILL keeps its ticket until its command ends too.
 
 // MARK: - Model
 
@@ -260,6 +273,204 @@ func identity(of pid: Int32) -> ProcessIdentity? {
   startTime(of: pid).map { ProcessIdentity(pid: pid, started: $0) }
 }
 
+// MARK: - Outside the queue
+
+/// Names of the processes that take a `heavy` slot when no request started them
+/// (`APE_QUEUE_WATCH`, comma separated, default `xcodebuild`; empty turns the look off).
+let watchedNames = Set(
+  (environment["APE_QUEUE_WATCH"] ?? "xcodebuild").split(separator: ",").map {
+    $0.trimmingCharacters(in: .whitespaces).lowercased()
+  }.filter { !$0.isEmpty })
+/// A watched process running longer than this is shown but no longer counted: it is more
+/// likely stuck than building.
+let outsideLimit = number("APE_QUEUE_OUTSIDE_MAX_SECONDS", default: 7200)
+
+struct ProcessEntry {
+  var pid: Int32
+  var parent: Int32
+  var started: Int
+  var name: String
+}
+
+/// A watched process no request started.
+struct OutsideProcess {
+  var pid: Int32
+  var started: Int
+  var name: String
+  var arguments: [String]
+  /// The Simulator keys its `-destination id=` names.
+  var simulators: [String]
+  /// Whether it takes slots: false once it runs longer than `APE_QUEUE_OUTSIDE_MAX_SECONDS`.
+  var counted: Bool
+}
+
+func cString<T>(_ tuple: T) -> String {
+  withUnsafeBytes(of: tuple) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+}
+
+/// Every live process with its parent, start time and name.
+func processTable() -> [ProcessEntry] {
+  let count = proc_listallpids(nil, 0)
+  guard count > 0 else { return [] }
+  var pids = [pid_t](repeating: 0, count: Int(count) + 64)
+  let filled = pids.withUnsafeMutableBytes {
+    proc_listallpids($0.baseAddress, Int32($0.count))
+  }
+  guard filled > 0 else { return [] }
+  var entries = [ProcessEntry]()
+  for pid in pids.prefix(Int(filled)) where pid > 0 {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_status != SZOMB
+    else { continue }
+    let name = cString(info.pbi_name)
+    entries.append(
+      ProcessEntry(
+        pid: pid, parent: Int32(bitPattern: info.pbi_ppid), started: Int(info.pbi_start_tvsec),
+        name: name.isEmpty ? cString(info.pbi_comm) : name))
+  }
+  return entries
+}
+
+/// A process's arguments, its name first; empty when they cannot be read.
+func arguments(of pid: Int32) -> [String] {
+  var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+  var size = 0
+  guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return [] }
+  var buffer = [UInt8](repeating: 0, count: size)
+  guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > 4 else { return [] }
+  let count = Int(buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) })
+  var index = 4
+  // The executable's path, then the padding before the arguments.
+  while index < size && buffer[index] != 0 { index += 1 }
+  while index < size && buffer[index] == 0 { index += 1 }
+  var result = [String]()
+  while result.count < count && index < size {
+    let start = index
+    while index < size && buffer[index] != 0 { index += 1 }
+    result.append(String(decoding: buffer[start..<index], as: UTF8.self))
+    index += 1
+  }
+  return result
+}
+
+/// The Simulator UDIDs, lowercased, that a command line's `-destination` names with `id=`, and
+/// whether a destination names its device only by `name=`.
+func destinations(in arguments: [String]) -> (ids: [String], byName: Bool) {
+  let text = arguments.joined(separator: " ")
+  guard
+    let pattern = try? NSRegularExpression(pattern: #"-destination[= ]+['"]?((?:(?! -)[^'"])*)"#)
+  else { return ([], false) }
+  var ids = Set<String>()
+  var byName = false
+  for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+    guard let range = Range(match.range(at: 1), in: text) else { continue }
+    let value = text[range]
+    if let id = value.range(
+      of: #"id=[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"#,
+      options: .regularExpression)
+    {
+      ids.insert(value[id].dropFirst(3).lowercased())
+    } else if value.contains("name=") {
+      byName = true
+    }
+  }
+  return (ids.sorted(), byName)
+}
+
+/// The watched processes that no request's process started, oldest first.
+func outsideProcesses(_ state: QueueState, now: Double) -> [OutsideProcess] {
+  guard !watchedNames.isEmpty else { return [] }
+  let table = processTable()
+  var parents = [Int32: Int32]()
+  for entry in table { parents[entry.pid] = entry.parent }
+  let owners = Set(state.tickets.flatMap { $0.processes.map(\.pid) })
+  func startedByRequest(_ pid: Int32) -> Bool {
+    var next = pid
+    for _ in 0..<64 {
+      if owners.contains(next) { return true }
+      guard next > 1, let parent = parents[next] else { return false }
+      next = parent
+    }
+    return false
+  }
+  return table.filter { watchedNames.contains($0.name.lowercased()) && !startedByRequest($0.pid) }
+    .sorted { ($0.started, $0.pid) < ($1.started, $1.pid) }
+    .map { entry in
+      let given = arguments(of: entry.pid)
+      return OutsideProcess(
+        pid: entry.pid, started: entry.started, name: entry.name, arguments: given,
+        simulators: destinations(in: given).ids.map { "simulator:" + $0 },
+        counted: now - Double(entry.started) < outsideLimit)
+    }
+}
+
+/// Why the Mac should start no more `normal` work: critical memory pressure (warning too with
+/// `APE_QUEUE_HOLD_BACK=warning`; many Macs under Simulator load sit at warning with memory to
+/// spare), or a serious or critical thermal state. Nil when it has room or `APE_QUEUE_HOLD_BACK=0`.
+/// `APE_QUEUE_MEMORY_PRESSURE` and `APE_QUEUE_THERMAL` stand in for the readings (for tests).
+func hostStrain() -> String? {
+  guard environment["APE_QUEUE_HOLD_BACK"] != "0" else { return nil }
+  var pressure = environment["APE_QUEUE_MEMORY_PRESSURE"]
+  if pressure == nil {
+    var level: Int32 = 0
+    var size = MemoryLayout<Int32>.size
+    if sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0 {
+      pressure = level >= 4 ? "critical" : level >= 2 ? "warning" : "normal"
+    }
+  }
+  let strict = environment["APE_QUEUE_HOLD_BACK"] == "warning"
+  if let pressure, pressure == "critical" || (strict && pressure == "warning") {
+    return "memory pressure \(pressure)"
+  }
+  var thermal = environment["APE_QUEUE_THERMAL"] ?? "nominal"
+  if environment["APE_QUEUE_THERMAL"] == nil {
+    switch ProcessInfo.processInfo.thermalState {
+    case .serious: thermal = "serious"
+    case .critical: thermal = "critical"
+    default: break
+    }
+  }
+  return thermal == "serious" || thermal == "critical" ? "thermal state \(thermal)" : nil
+}
+
+/// What the Mac shows outside the queue, read once per pass over the state under its lock.
+struct HostLook {
+  var outside = [OutsideProcess]()
+  var strain: String?
+}
+
+var look = HostLook()
+
+/// Keys whose work loads the Mac, the ones a strained Mac holds back.
+func loadsHost(_ key: String) -> Bool {
+  key == "heavy" || key == "simulators" || key.hasPrefix("simulator:")
+}
+
+/// Why a waiting request is held back, or nil. Only a `normal` or `low` request that is not nested
+/// and needs a key that loads the Mac, and only while something already runs on such a key, so a
+/// strained Mac still runs one job rather than none.
+func heldBack(
+  _ ticket: Ticket, needed: [String], inUse: [String: Int], in state: QueueState, now: Double
+) -> String? {
+  guard let strain = look.strain, effectivePriority(ticket, now: now) >= defaultPriority,
+    enclosing(ticket, in: state).isEmpty, needed.contains(where: loadsHost),
+    inUse.contains(where: { loadsHost($0.key) && $0.value > 0 })
+  else { return nil }
+  return strain
+}
+
+/// The counted outside processes on keys a request needs, as a phrase; nil when there are none.
+func outsideNote(for needed: [String]) -> String? {
+  let wanted = Set(needed)
+  let relevant = look.outside.filter { process in
+    process.counted && (wanted.contains("heavy") || !wanted.isDisjoint(with: process.simulators))
+  }
+  guard !relevant.isEmpty else { return nil }
+  return "\(relevant.count) outside the queue ("
+    + relevant.map { "\($0.name) pid \($0.pid)" }.joined(separator: ", ") + ")"
+}
+
 func record(_ kind: String, _ ticket: Ticket, in state: inout QueueState, now: Double) {
   state.recent.append(
     Event(
@@ -345,9 +556,10 @@ func grant(_ state: inout QueueState, now: Double) {
   for ticket in waiting(state, now: now) {
     let needed = stillNeeded(by: ticket, in: state)
     let nested = !enclosing(ticket, in: state).isEmpty
-    let free = needed.allSatisfy {
-      (nested || !held.contains($0)) && inUse[$0, default: 0] < capacity(of: $0, in: state)
-    }
+    let free =
+      needed.allSatisfy {
+        (nested || !held.contains($0)) && inUse[$0, default: 0] < capacity(of: $0, in: state)
+      } && heldBack(ticket, needed: needed, inUse: inUse, in: state, now: now) == nil
     guard free, let index = state.tickets.firstIndex(where: { $0.id == ticket.id }) else {
       held.formUnion(needed)
       continue
@@ -465,11 +677,25 @@ func stillNeeded(by ticket: Ticket, in state: QueueState) -> [String] {
 }
 
 /// The slots each key has in use: every running request counts the keys it needs, so a nested
-/// request takes no second slot for a key its parent holds.
+/// request takes no second slot for a key its parent holds. Counted outside processes take a
+/// `heavy` slot each, less one for each running `heavy` request without a process, which may be
+/// running one of them, and the Simulator they name when no request holds it.
 func slotsInUse(_ state: QueueState) -> [String: Int] {
   var inUse = [String: Int]()
+  var untracked = 0
   for ticket in state.tickets where ticket.isRunning {
-    for resource in stillNeeded(by: ticket, in: state) { inUse[resource, default: 0] += 1 }
+    let needed = stillNeeded(by: ticket, in: state)
+    for resource in needed { inUse[resource, default: 0] += 1 }
+    if ticket.processes.isEmpty && needed.contains("heavy") { untracked += 1 }
+  }
+  let held = Set(inUse.keys)
+  let counted = look.outside.filter(\.counted)
+  if counted.count > untracked { inUse["heavy", default: 0] += counted.count - untracked }
+  for process in counted {
+    for key in process.simulators where !held.contains(key) {
+      inUse[key, default: 0] += 1
+      inUse["simulators", default: 0] += 1
+    }
   }
   return inUse
 }
@@ -548,6 +774,7 @@ func withState<Result>(_ body: (inout QueueState, Double) throws -> Result) thro
     }
   }
   let now = Date().timeIntervalSince1970
+  look = HostLook(outside: outsideProcesses(state, now: now), strain: hostStrain())
   prune(&state, now: now)
   // Settled before `body` too, so it sees who runs now that the dropped requests are gone.
   settle(&state, now: now)
@@ -581,6 +808,7 @@ struct Options {
   var apply = false
   var parent: String?
   var keep = false
+  var autoSimulator = true
   var platform: String?
   var positional = [String]()
   var command = [String]()
@@ -632,6 +860,7 @@ func parse(_ arguments: [String]) throws -> Options {
     case "--force": options.force = true
     case "--apply": options.apply = true
     case "--no-preempt": options.keep = true
+    case "--no-auto-sim": options.autoSimulator = false
     case "--platform": options.platform = oneLine(try value(argument), limit: 20).lowercased()
     case _ where argument.hasPrefix("-"):
       throw Failure(code: 64, message: "unknown option \(argument)")
@@ -730,6 +959,14 @@ func object(_ ticket: Ticket, in state: QueueState, now: Double) -> [String: Any
     object["effective_priority"] =
       priorityNames[min(3, max(0, effectivePriority(ticket, now: now)))]
     object["ahead"] = ahead(of: ticket, in: state, now: now).map(\.id)
+    let needed = stillNeeded(by: ticket, in: state)
+    object["held_back"] =
+      heldBack(ticket, needed: needed, inUse: slotsInUse(state), in: state, now: now)
+      ?? NSNull()
+    object["outside"] = look.outside.filter { process in
+      process.counted
+        && (needed.contains("heavy") || !Set(needed).isDisjoint(with: process.simulators))
+    }.map { Int($0.pid) }
   }
   if ticket.processes.isEmpty {
     object["lease_seconds_left"] = Int(ticket.heartbeatAt + ticket.ttl - now)
@@ -754,9 +991,14 @@ func line(_ ticket: Ticket, in state: QueueState, now: Double) -> String {
     }
   } else {
     let blockers = ahead(of: ticket, in: state, now: now).map(\.id)
+    let needed = stillNeeded(by: ticket, in: state)
     parts.append(
       "waiting \(span(now - ticket.enqueuedAt))"
-        + (blockers.isEmpty ? "" : ", behind \(blockers.joined(separator: " "))"))
+        + (blockers.isEmpty ? "" : ", behind \(blockers.joined(separator: " "))")
+        + (outsideNote(for: needed).map { ", " + $0 } ?? "")
+        + (heldBack(ticket, needed: needed, inUse: slotsInUse(state), in: state, now: now).map {
+          ", held back: " + $0
+        } ?? ""))
   }
   parts.append(
     ticket.processes.isEmpty
@@ -780,8 +1022,14 @@ func standing(_ ticket: Ticket, in state: QueueState, now: Double) -> String {
       + ($0.yieldTo == ticket.id
         ? ", asked to make way within \(span(($0.yieldBy ?? now) - now))" : "")
   }
+  let needed = stillNeeded(by: ticket, in: state)
+  let reasons =
+    blockers + (outsideNote(for: needed).map { [$0] } ?? [])
+    + (heldBack(ticket, needed: needed, inUse: slotsInUse(state), in: state, now: now).map {
+      ["held back: \($0)"]
+    } ?? [])
   return "\(ticket.id) waiting position \(position(of: ticket, in: state, now: now)) \(resources)"
-    + (blockers.isEmpty ? "" : " (ahead: \(blockers.joined(separator: "; ")))")
+    + (reasons.isEmpty ? "" : " (ahead: \(reasons.joined(separator: "; ")))")
 }
 
 func report(_ ticket: Ticket, in state: QueueState, now: Double, json: Bool) throws {
@@ -806,6 +1054,14 @@ func status(_ options: Options) throws {
     // which older compilers, such as the one CI type-checks with, reject.
     let listing: [String: Any] = [
       "now": Int(now), "default_capacity": 1, "capacities": state.capacities,
+      "held_back": look.strain ?? NSNull(),
+      "outside": look.outside.map {
+        [
+          "pid": Int($0.pid), "name": $0.name, "running_seconds": Int(now) - $0.started,
+          "counted": $0.counted, "simulators": $0.simulators,
+          "command": oneLine($0.arguments.joined(separator: " "), limit: 400),
+        ] as [String: Any]
+      },
       "running": running.map { object($0, in: state, now: now) },
       "waiting": order.map { object($0, in: state, now: now) },
       "recent": state.recent.map {
@@ -821,7 +1077,8 @@ func status(_ options: Options) throws {
     return
   }
   if options.brief {
-    guard !shown.isEmpty else { return }
+    let counted = look.outside.filter(\.counted)
+    guard !shown.isEmpty || !counted.isEmpty else { return }
     func short(_ ticket: Ticket) -> String {
       "\(ticket.id) \(ticket.resources.joined(separator: "+")) \(whoShort(ticket))"
         + quoted(ticket.label) + " "
@@ -833,6 +1090,12 @@ func status(_ options: Options) throws {
     parts.append("\(order.count) waiting")
     if let next = order.first {
       parts[1] += " (next: \(short(next)) \(priorityNames[min(3, max(0, next.priority))]))"
+    }
+    if !counted.isEmpty {
+      parts.append(
+        "\(counted.count) outside the queue ("
+          + counted.map { "\($0.name) pid \($0.pid) \(span(now - Double($0.started)))" }
+          .joined(separator: "; ") + ")")
     }
     emit(parts.joined(separator: ", "))
     return
@@ -847,6 +1110,21 @@ func status(_ options: Options) throws {
     for (index, ticket) in order.enumerated() {
       emit("  \(index + 1). " + line(ticket, in: state, now: now))
     }
+  }
+  if !look.outside.isEmpty {
+    emit("OUTSIDE THE QUEUE (no request started these)")
+    for process in look.outside {
+      let keys = (["heavy"] + process.simulators).joined(separator: ", ")
+      emit(
+        "  \(process.name) pid \(process.pid)  running \(span(now - Double(process.started)))  "
+          + (process.counted
+            ? "counted on \(keys)"
+            : "not counted: running over \(span(outsideLimit)), may be stuck")
+          + "  " + oneLine(process.arguments.joined(separator: " "), limit: 120))
+    }
+  }
+  if let strain = look.strain {
+    emit("HOLDING BACK  normal and low work for heavy and Simulators: \(strain)")
   }
   let limits = state.capacities.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }
   emit("CAPACITY  " + (limits + ["every other resource 1"]).joined(separator: ", "))
@@ -1059,7 +1337,14 @@ func poolDevices(_ listing: Data, in state: QueueState) throws -> [PoolDevice] {
     if !letters(device.type).hasPrefix(letters(device.name)) {
       devices[index].notes.append("named for a task")
     }
-    if device.state == "Booted", device.holder == nil, device.waiters.isEmpty {
+    let users = look.outside.filter {
+      $0.simulators.contains("simulator:" + device.udid.lowercased())
+    }
+    if !users.isEmpty {
+      devices[index].notes.append(
+        "used outside the queue by "
+          + users.map { "\($0.name) pid \($0.pid)" }.joined(separator: ", "))
+    } else if device.state == "Booted", device.holder == nil, device.waiters.isEmpty {
       devices[index].notes.append("booted, no request holds it")
     }
   }
@@ -1138,9 +1423,26 @@ func drop(_ id: String, as kind: String) {
 }
 
 /// Queues the command, waits for its turn, runs it and releases the request when it ends.
-func run(_ options: Options) throws -> Int32 {
+func run(_ given: Options) throws -> Int32 {
+  var options = given
   guard !options.command.isEmpty else {
     throw Failure(code: 64, message: "run needs `-- <command>`")
+  }
+  // An xcodebuild command names its Simulator in `-destination`; take that device too, so a
+  // session that forgot its key still cannot share the device with another.
+  if options.autoSimulator, options.command.joined(separator: " ").contains("xcodebuild") {
+    let named = destinations(in: options.command)
+    let keys = named.ids.map { "simulator:" + $0 }.filter { !options.resources.contains($0) }
+    if !keys.isEmpty {
+      options.resources = Array(Set(options.resources + keys + ["simulators"])).sorted()
+      say("also takes \(keys.joined(separator: ", ")) and simulators, read from -destination")
+    } else if named.ids.isEmpty, named.byName,
+      !options.resources.contains(where: { $0.hasPrefix("simulator:") })
+    {
+      say(
+        "-destination names its device by name: add --resource simulator:<UDID> (see `pool`) "
+          + "so no other session uses that device")
+    }
   }
   guard let own = identity(of: getpid()) else {
     throw Failure(code: 73, message: "cannot read this process's start time")
