@@ -6,15 +6,16 @@ import Foundation
 //
 //   resource-queue.sh run --resource <key> [--resource <key>...] [--priority <level>]
 //                         [--label <text>] [--wait <duration>] [--in <ticket>]
-//                         -- <command> [arguments...]
+//                         [--no-preempt] -- <command> [arguments...]
 //   resource-queue.sh acquire --resource <key>... [--priority <level>] [--label <text>]
-//                             [--ttl <duration>] [--in <ticket>]
+//                             [--ttl <duration>] [--in <ticket>] [--no-preempt]
 //   resource-queue.sh wait <ticket> [--timeout <duration>]
 //   resource-queue.sh heartbeat <ticket> [--ttl <duration>]
 //   resource-queue.sh release <ticket> [--force]
 //   resource-queue.sh status [--json | --brief] [--resource <key>]
 //   resource-queue.sh capacity [<key> <slots>]
 //   resource-queue.sh host [--apply] [--json]
+//   resource-queue.sh pool [--platform <name>] [--json]
 //   resource-queue.sh prune
 //
 // One JSON state file under `APE_QUEUE_HOME` (else
@@ -30,18 +31,35 @@ import Foundation
 // rises one level for every `APE_QUEUE_AGING_SECONDS` (900) it waits, up to `high`, so it cannot
 // starve.
 //
+// Preemption: a waiting `urgent` request that finds every slot of a key it needs taken asks
+// running `normal` or `low` requests of other sessions to make way, the ones with the least
+// priority and the shortest run first, only as many as it needs, and only when that frees every
+// key it waits for. An asked request sees it in `heartbeat` and `wait` (status 76) and in
+// `status`, and has `APE_QUEUE_PREEMPT_SECONDS` (120) to release at a safe point. After that
+// the queue takes the request back as `preempted`, with every request nested in it; a `run`
+// wrapper then stops its command with SIGTERM and exits 75. A request queued with `--no-preempt`,
+// and any `urgent` or `high` one, is never asked. The ask lapses when the `urgent` request no
+// longer needs the slot.
+//
 // Every command first drops the requests whose owner is gone, then grants what became free:
 //   - a `run` request lives while its wrapper or its command is alive (pid and start time);
 //   - an `acquire` request lives until `--ttl` (15m) after its last `acquire`, `wait` or
 //     `heartbeat`, whether it is waiting or running.
 // Dropped requests stay in `status` under `recent` with the reason.
 //
+// `pool` lists the available Simulator devices by platform and runtime with each device's state,
+// the request that holds it and how many wait for it, and marks what the pool rules discourage:
+// a second device of one type on one runtime, a device named for a task, and a booted device no
+// request holds. It only reads: one bounded `xcrun simctl list --json devices available`
+// (`APE_QUEUE_SIMCTL_SECONDS`, 20) outside the state lock, then the queue.
+//
 // `host` reads this Mac's cores and memory and prints how many `heavy` jobs and how many
 // Simulators in use (`simulators`) it should carry at once; `--apply` stores them as capacities.
 //
 // Exit status: 0 done; 64 usage; 69 no such ticket; 73 the state cannot be read or written;
-// 75 still waiting at the timeout, the state lock stayed busy, or the queue is full; 77 another
-// session's ticket. `run` returns its command's own status once the command has started, or 127
+// 75 still waiting at the timeout, the state lock stayed busy, the queue is full, or a `run`
+// command was preempted; 76 the ticket runs but must make way for an `urgent` request; 77
+// another session's ticket. `run` returns its command's own status once the command has started, or 127
 // when it cannot start; the wrapper script exits 125 when it cannot compile this file.
 //
 // Limits: the queue is cooperative. It orders the sessions that use it and cannot see work
@@ -72,14 +90,24 @@ struct Ticket: Codable {
   var processes: [ProcessIdentity]
   /// The running request this one is nested in (`--in`), or nil.
   var parent: String?
+  /// `--no-preempt`: no `urgent` request asks this one to make way. Nil means it may be asked.
+  var keep: Bool?
+  /// The waiting `urgent` request this running one was asked to make way for, or nil.
+  var yieldTo: String?
+  /// When it must have released; after that the queue takes it back as `preempted`.
+  var yieldBy: Double?
 
   var isRunning: Bool { grantedAt != nil }
+  var isPreemptible: Bool { keep != true && priority >= defaultPriority }
 
   enum CodingKeys: String, CodingKey {
     case id, sequence, resources, priority, label, session, client, cwd, ttl, processes, parent
     case enqueuedAt = "enqueued_at"
     case grantedAt = "granted_at"
     case heartbeatAt = "heartbeat_at"
+    case keep = "no_preempt"
+    case yieldTo = "yield_to"
+    case yieldBy = "yield_by"
   }
 }
 
@@ -124,6 +152,10 @@ let agingInterval = number("APE_QUEUE_AGING_SECONDS", default: 900)
 let pollInterval = max(0.05, number("APE_QUEUE_POLL_MS", default: 1000) / 1000)
 /// How long a command waits for the state lock before it gives up with status 75.
 let lockPatience = number("APE_QUEUE_LOCK_SECONDS", default: 15)
+/// How long a running request asked to make way for an `urgent` one has to release.
+let preemptGrace = number("APE_QUEUE_PREEMPT_SECONDS", default: 120)
+/// The exit status that tells a holder to release at a safe point and acquire again.
+let yieldStatus: Int32 = 76
 
 let home = environment["HOME"] ?? NSHomeDirectory()
 let queueHome = URL(
@@ -254,6 +286,35 @@ func prune(_ state: inout QueueState, now: Double) {
     if let reason { record(reason, ticket, in: &state, now: now) } else { kept.append(ticket) }
   }
   state.tickets = kept
+  guard state.tickets.contains(where: { $0.yieldBy.map { now >= $0 } == true }) else { return }
+  // Before taking anything back, count the slots this pass freed: grant what is now free and
+  // ask again, so a holder is taken back only while its `urgent` request still waits and still
+  // needs it.
+  settle(&state, now: now)
+  let urgentWaiting = Set(
+    state.tickets.filter { !$0.isRunning && $0.priority == 0 }.map(\.id))
+  var removed = Set<String>()
+  state.tickets = state.tickets.filter { ticket in
+    guard ticket.isRunning, let deadline = ticket.yieldBy, now >= deadline,
+      let urgent = ticket.yieldTo, urgentWaiting.contains(urgent)
+    else { return true }
+    record("preempted", ticket, in: &state, now: now)
+    removed.insert(ticket.id)
+    return false
+  }
+  // A request nested in a preempted one goes with it: once its parent is gone it would hold the
+  // parent's keys itself, and the `urgent` request would still wait.
+  while true {
+    let orphans = state.tickets.filter { ticket in
+      ticket.parent.map(removed.contains) == true
+    }
+    guard !orphans.isEmpty else { break }
+    for orphan in orphans {
+      record("preempted", orphan, in: &state, now: now)
+      removed.insert(orphan.id)
+    }
+    state.tickets.removeAll { removed.contains($0.id) }
+  }
 }
 
 func effectivePriority(_ ticket: Ticket, now: Double) -> Int {
@@ -294,6 +355,92 @@ func grant(_ state: inout QueueState, now: Double) {
     state.tickets[index].grantedAt = now
     for resource in needed { inUse[resource, default: 0] += 1 }
   }
+}
+
+/// Asks running requests to make way for waiting `urgent` ones that every slot of a key keeps
+/// out. Each `urgent` request, in grant order, picks from the preemptible running holders of
+/// each key it still needs, of another session: ones already asked first, then the lowest
+/// priority, then the shortest run. It asks only when that frees every key it needs, and counts
+/// the slots it will take, so a later `urgent` request asks for its own. An ask that no `urgent`
+/// request needs any more lapses; one that stays keeps its deadline.
+func preempt(_ state: inout QueueState, now: Double) {
+  var inUse = slotsInUse(state)
+  var chosen = [String: String]()
+  // Keys an earlier `urgent` request waits for and cannot get by asking: it keeps its place on
+  // them, as in `grant`, so a later `urgent` request asking for one would free a slot for nobody.
+  var blocked = Set<String>()
+  for urgent in waiting(state, now: now) where urgent.priority == 0 {
+    let needed = stillNeeded(by: urgent, in: state)
+    guard blocked.isDisjoint(with: needed) else {
+      blocked.formUnion(needed)
+      continue
+    }
+    var trial = inUse
+    var picks = [String]()
+    var possible = true
+    for resource in needed {
+      while trial[resource, default: 0] >= capacity(of: resource, in: state) {
+        let candidates = state.tickets.filter {
+          $0.isRunning && $0.isPreemptible && $0.session != urgent.session
+            && chosen[$0.id] == nil && !picks.contains($0.id)
+            && stillNeeded(by: $0, in: state).contains(resource)
+        }.sorted {
+          ($0.yieldTo == nil ? 1 : 0, -$0.priority, -($0.grantedAt ?? 0))
+            < ($1.yieldTo == nil ? 1 : 0, -$1.priority, -($1.grantedAt ?? 0))
+        }
+        guard let victim = candidates.first else {
+          possible = false
+          break
+        }
+        picks.append(victim.id)
+        for held in stillNeeded(by: victim, in: state) { trial[held, default: 0] -= 1 }
+      }
+      if !possible { break }
+    }
+    guard possible else {
+      blocked.formUnion(needed)
+      continue
+    }
+    // Picked key by key, an early pick can turn out unneeded once a later one frees the same
+    // key; give back each pick, latest first, whose slots the request can do without.
+    for pick in picks.reversed() {
+      guard let victim = state.tickets.first(where: { $0.id == pick }) else { continue }
+      var without = trial
+      for held in stillNeeded(by: victim, in: state) { without[held, default: 0] += 1 }
+      if needed.allSatisfy({ without[$0, default: 0] < capacity(of: $0, in: state) }) {
+        trial = without
+        picks.removeAll { $0 == pick }
+      }
+    }
+    for pick in picks { chosen[pick] = urgent.id }
+    for resource in needed { trial[resource, default: 0] += 1 }
+    inUse = trial
+  }
+  for index in state.tickets.indices where state.tickets[index].isRunning {
+    if let urgent = chosen[state.tickets[index].id] {
+      // A new ask, or one moved to another `urgent` request, gets the full grace.
+      if state.tickets[index].yieldBy == nil || state.tickets[index].yieldTo != urgent {
+        state.tickets[index].yieldBy = now + preemptGrace
+      }
+      state.tickets[index].yieldTo = urgent
+    } else {
+      state.tickets[index].yieldTo = nil
+      state.tickets[index].yieldBy = nil
+    }
+  }
+}
+
+/// Grants what is free, then asks for what an `urgent` request still waits for.
+func settle(_ state: inout QueueState, now: Double) {
+  grant(&state, now: now)
+  preempt(&state, now: now)
+}
+
+/// The running request that holds a key, named by the request a nested step runs in rather than
+/// by the step.
+func outermostHolder(of key: String, in state: QueueState) -> Ticket? {
+  let holders = state.tickets.filter { $0.isRunning && $0.resources.contains(key) }
+  return holders.first { enclosing($0, in: state).isEmpty } ?? holders.first
 }
 
 /// The running requests a request is nested in, innermost first; empty when it is not nested or
@@ -402,10 +549,10 @@ func withState<Result>(_ body: (inout QueueState, Double) throws -> Result) thro
   }
   let now = Date().timeIntervalSince1970
   prune(&state, now: now)
-  // Granted before `body` too, so it sees who runs now that the dropped requests are gone.
-  grant(&state, now: now)
+  // Settled before `body` too, so it sees who runs now that the dropped requests are gone.
+  settle(&state, now: now)
   let result = try body(&state, now)
-  grant(&state, now: now)
+  settle(&state, now: now)
   let after = try encoder().encode(state)
   if after != before {
     do {
@@ -433,6 +580,8 @@ struct Options {
   var force = false
   var apply = false
   var parent: String?
+  var keep = false
+  var platform: String?
   var positional = [String]()
   var command = [String]()
 }
@@ -482,6 +631,8 @@ func parse(_ arguments: [String]) throws -> Options {
     case "--brief": options.brief = true
     case "--force": options.force = true
     case "--apply": options.apply = true
+    case "--no-preempt": options.keep = true
+    case "--platform": options.platform = oneLine(try value(argument), limit: 20).lowercased()
     case _ where argument.hasPrefix("-"):
       throw Failure(code: 64, message: "unknown option \(argument)")
     default: options.positional.append(argument)
@@ -523,7 +674,8 @@ func newTicket(
     sequence: state.sequence, resources: options.resources, priority: options.priority,
     label: options.label, session: options.session, client: options.client,
     cwd: FileManager.default.currentDirectoryPath, enqueuedAt: now, grantedAt: nil,
-    heartbeatAt: now, ttl: options.ttl, processes: processes, parent: options.parent)
+    heartbeatAt: now, ttl: options.ttl, processes: processes, parent: options.parent,
+    keep: options.keep ? true : nil)
   state.tickets.append(ticket)
   return ticket
 }
@@ -535,11 +687,29 @@ func ticketID(_ options: Options) throws -> String {
   return id
 }
 
-func missing(_ id: String) -> Failure {
-  Failure(
+func missing(_ id: String, in state: QueueState? = nil) -> Failure {
+  if let event = state?.recent.last(where: { $0.id == id }), event.kind == "preempted" {
+    return Failure(
+      code: 69,
+      message: "no ticket \(id): it was preempted for an urgent request after it did not release "
+        + "in time. Acquire again; it runs after the urgent request.")
+  }
+  return Failure(
     code: 69,
     message: "no ticket \(id): it was released, or dropped when its owner stopped or its lease "
       + "ran out. Run `status` for the reason and acquire again.")
+}
+
+/// What a running request asked to make way must do, for its owner; nil when it was not asked.
+func yieldNotice(_ ticket: Ticket, in state: QueueState, now: Double) -> String? {
+  guard ticket.isRunning, let urgent = ticket.yieldTo, let deadline = ticket.yieldBy else {
+    return nil
+  }
+  let asker = state.tickets.first { $0.id == urgent }
+  return "\(ticket.id) must make way for urgent \(urgent)"
+    + (asker.map { " \(whoShort($0))\(quoted($0.label))" } ?? "")
+    + ": release it at a safe point within \(span(deadline - now)) and acquire again, or the "
+    + "queue takes it back" + (ticket.processes.isEmpty ? "" : " and stops its command")
 }
 
 // MARK: - Reports
@@ -564,6 +734,11 @@ func object(_ ticket: Ticket, in state: QueueState, now: Double) -> [String: Any
   if ticket.processes.isEmpty {
     object["lease_seconds_left"] = Int(ticket.heartbeatAt + ticket.ttl - now)
   }
+  object["preemptible"] = ticket.isPreemptible
+  if let urgent = ticket.yieldTo, let deadline = ticket.yieldBy {
+    object["yield_to"] = urgent
+    object["yield_seconds_left"] = max(0, Int(deadline - now))
+  }
   return object
 }
 
@@ -574,6 +749,9 @@ func line(_ ticket: Ticket, in state: QueueState, now: Double) -> String {
   ]
   if let granted = ticket.grantedAt {
     parts.append("running \(span(now - granted)), queued \(span(now - ticket.enqueuedAt)) ago")
+    if let urgent = ticket.yieldTo, let deadline = ticket.yieldBy {
+      parts.append("MAKE WAY for \(urgent) within \(span(deadline - now))")
+    }
   } else {
     let blockers = ahead(of: ticket, in: state, now: now).map(\.id)
     parts.append(
@@ -584,6 +762,7 @@ func line(_ ticket: Ticket, in state: QueueState, now: Double) -> String {
     ticket.processes.isEmpty
       ? "lease \(span(ticket.heartbeatAt + ticket.ttl - now)) left"
       : "pid \(ticket.processes.map { String($0.pid) }.joined(separator: ","))")
+  if ticket.keep == true { parts.append("no-preempt") }
   parts.append(ticket.cwd.hasPrefix(home) ? "~" + ticket.cwd.dropFirst(home.count) : ticket.cwd)
   return parts.joined(separator: "  ")
 }
@@ -591,10 +770,15 @@ func line(_ ticket: Ticket, in state: QueueState, now: Double) -> String {
 /// Where a request stands, for the session that just asked.
 func standing(_ ticket: Ticket, in state: QueueState, now: Double) -> String {
   let resources = ticket.resources.joined(separator: ", ")
-  guard !ticket.isRunning else { return "\(ticket.id) running \(resources)" }
+  guard !ticket.isRunning else {
+    return "\(ticket.id) running \(resources)"
+      + (yieldNotice(ticket, in: state, now: now).map { "; " + $0 } ?? "")
+  }
   let blockers = ahead(of: ticket, in: state, now: now).map {
     "\($0.id) \(whoShort($0))\(quoted($0.label)) "
       + ($0.grantedAt.map { "running \(span(now - $0))" } ?? "waiting")
+      + ($0.yieldTo == ticket.id
+        ? ", asked to make way within \(span(($0.yieldBy ?? now) - now))" : "")
   }
   return "\(ticket.id) waiting position \(position(of: ticket, in: state, now: now)) \(resources)"
     + (blockers.isEmpty ? "" : " (ahead: \(blockers.joined(separator: "; ")))")
@@ -642,6 +826,7 @@ func status(_ options: Options) throws {
       "\(ticket.id) \(ticket.resources.joined(separator: "+")) \(whoShort(ticket))"
         + quoted(ticket.label) + " "
         + span(now - (ticket.grantedAt ?? ticket.enqueuedAt))
+        + (ticket.yieldTo.map { " making way for \($0)" } ?? "")
     }
     var parts = ["\(running.count) running"]
     if !running.isEmpty { parts[0] += " (\(running.map(short).joined(separator: "; ")))" }
@@ -757,6 +942,189 @@ func host(_ options: Options) throws {
       + (configured == recommended ? "" : "  (host --apply stores the recommended values)"))
 }
 
+// MARK: - Simulator pool
+
+struct PoolDevice {
+  var udid: String
+  var name: String
+  var state: String
+  var platform: String
+  var version: String
+  var type: String
+  var holder: Ticket?
+  var waiters: [Ticket]
+  var notes: [String]
+}
+
+/// `xcrun simctl list --json devices available`, bounded, or the file `APE_QUEUE_SIMCTL_JSON`
+/// names (for tests).
+func simulatorListing() throws -> Data {
+  if let fixture = environment["APE_QUEUE_SIMCTL_JSON"] {
+    do { return try Data(contentsOf: URL(fileURLWithPath: fixture)) } catch {
+      throw Failure(code: 73, message: "cannot read \(fixture): \(error.localizedDescription)")
+    }
+  }
+  let limit = number("APE_QUEUE_SIMCTL_SECONDS", default: 20)
+  let process = Process()
+  process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+  process.arguments = ["simctl", "list", "--json", "devices", "available"]
+  let output = Pipe()
+  process.standardOutput = output
+  process.standardError = FileHandle.nullDevice
+  do { try process.run() } catch {
+    throw Failure(code: 73, message: "cannot run xcrun simctl: \(error.localizedDescription)")
+  }
+  // Read while it runs: the listing is larger than a pipe holds.
+  var data = Data()
+  let finished = DispatchSemaphore(value: 0)
+  DispatchQueue.global().async {
+    data = output.fileHandleForReading.readDataToEndOfFile()
+    finished.signal()
+  }
+  guard finished.wait(timeout: .now() + limit) == .success else {
+    process.terminate()
+    throw Failure(
+      code: 75,
+      message: "xcrun simctl list did not answer within \(span(limit)); CoreSimulator may be "
+        + "stalled (see core-simulator-health)")
+  }
+  process.waitUntilExit()
+  guard process.terminationStatus == 0 else {
+    throw Failure(code: 73, message: "xcrun simctl list exited \(process.terminationStatus)")
+  }
+  return data
+}
+
+/// `iOS 26.0` from `com.apple.CoreSimulator.SimRuntime.iOS-26-0`; `xrOS` reads as visionOS.
+func runtimeName(_ identifier: String) -> (platform: String, version: String) {
+  let tail = identifier.components(separatedBy: "SimRuntime.").last ?? identifier
+  var parts = tail.split(separator: "-").map(String.init)
+  guard !parts.isEmpty else { return (tail, "") }
+  var platform = parts.removeFirst()
+  if platform == "xrOS" { platform = "visionOS" }
+  // A device-specific runtime such as `iOS-27-2-iPhone19-4` keeps its suffix after the version.
+  let numbers = parts.prefix { Int($0) != nil }
+  let rest = parts.dropFirst(numbers.count)
+  return (
+    platform,
+    numbers.joined(separator: ".") + (rest.isEmpty ? "" : " " + rest.joined(separator: "-"))
+  )
+}
+
+/// `iPhone 17 Pro` from `com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro`.
+func deviceTypeName(_ identifier: String?, fallback: String) -> String {
+  guard let identifier, let tail = identifier.components(separatedBy: "SimDeviceType.").last,
+    !tail.isEmpty
+  else { return fallback }
+  return tail.replacingOccurrences(of: "-", with: " ")
+}
+
+func poolDevices(_ listing: Data, in state: QueueState) throws -> [PoolDevice] {
+  guard let object = try? JSONSerialization.jsonObject(with: listing) as? [String: Any],
+    let runtimes = object["devices"] as? [String: [[String: Any]]]
+  else { throw Failure(code: 73, message: "xcrun simctl list gave no device listing") }
+  var devices = [PoolDevice]()
+  for (runtime, entries) in runtimes {
+    let (platform, version) = runtimeName(runtime)
+    for entry in entries where entry["isAvailable"] as? Bool != false {
+      guard let udid = entry["udid"] as? String else { continue }
+      let name = entry["name"] as? String ?? udid
+      let key = "simulator:" + udid.lowercased()
+      devices.append(
+        PoolDevice(
+          udid: udid, name: name, state: entry["state"] as? String ?? "Unknown",
+          platform: platform, version: version,
+          type: deviceTypeName(entry["deviceTypeIdentifier"] as? String, fallback: name),
+          holder: outermostHolder(of: key, in: state),
+          waiters: state.tickets.filter { !$0.isRunning && $0.resources.contains(key) },
+          notes: []))
+    }
+  }
+  var counts = [String: Int]()
+  for device in devices {
+    counts["\(device.platform) \(device.version) \(device.type)", default: 0] += 1
+  }
+  for index in devices.indices {
+    let device = devices[index]
+    if counts["\(device.platform) \(device.version) \(device.type)", default: 0] > 1 {
+      devices[index].notes.append("second \(device.type) on \(device.platform) \(device.version)")
+    }
+    // Xcode names a new device after its type (`iPad Pro 11-inch (M5)` for the type
+    // `iPad-Pro-11-inch-M5-12GB`); any other name was given for a task or a person.
+    func letters(_ text: String) -> String {
+      String(
+        text.lowercased().unicodeScalars.filter(CharacterSet.alphanumerics.contains).map(
+          Character.init))
+    }
+    if !letters(device.type).hasPrefix(letters(device.name)) {
+      devices[index].notes.append("named for a task")
+    }
+    if device.state == "Booted", device.holder == nil, device.waiters.isEmpty {
+      devices[index].notes.append("booted, no request holds it")
+    }
+  }
+  return devices.sorted {
+    ($0.platform, $0.version, $0.type, $0.name, $0.udid)
+      < ($1.platform, $1.version, $1.type, $1.name, $1.udid)
+  }
+}
+
+func pool(_ options: Options) throws {
+  let listing = try simulatorListing()
+  let (state, now) = try withState { state, now in (state, now) }
+  var devices = try poolDevices(listing, in: state)
+  if let platform = options.platform {
+    devices = devices.filter { $0.platform.lowercased() == platform }
+  }
+  let booted = devices.filter { $0.state == "Booted" }.count
+  let slots = capacity(of: "simulators", in: state)
+  if options.json {
+    func holderObject(_ ticket: Ticket) -> [String: Any] {
+      [
+        "id": ticket.id, "session": ticket.session, "client": ticket.client, "label": ticket.label,
+        "running_seconds": Int(now - (ticket.grantedAt ?? now)),
+      ]
+    }
+    let listing: [String: Any] = [
+      "booted": booted, "simulators_capacity": slots,
+      "devices": devices.map { device -> [String: Any] in
+        [
+          "udid": device.udid, "name": device.name, "state": device.state,
+          "platform": device.platform, "runtime": device.version, "type": device.type,
+          "holder": device.holder.map(holderObject) ?? NSNull(),
+          "waiting": device.waiters.map(\.id), "notes": device.notes,
+        ]
+      },
+    ]
+    let data = try JSONSerialization.data(
+      withJSONObject: listing, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    emit(String(decoding: data, as: UTF8.self))
+    return
+  }
+  emit(
+    "Simulator pool: \(devices.count) devices, \(booted) booted; `simulators` capacity \(slots)"
+      + (booted > slots ? " (more booted than the pool carries)" : ""))
+  var group = ""
+  for device in devices {
+    let heading = "\(device.platform) \(device.version)"
+    if heading != group {
+      group = heading
+      emit(heading)
+    }
+    var parts = ["  \(device.name)", device.udid, device.state]
+    if let holder = device.holder {
+      parts.append(
+        "held by \(holder.id) \(whoShort(holder))\(quoted(holder.label)) "
+          + span(now - (holder.grantedAt ?? now)))
+    } else {
+      parts.append("free")
+    }
+    if !device.waiters.isEmpty { parts.append("\(device.waiters.count) waiting") }
+    if !device.notes.isEmpty { parts.append("! " + device.notes.joined(separator: "; ")) }
+    emit(parts.joined(separator: "  "))
+  }
+}
+
 // MARK: - Commands
 
 /// The signal that asked this process to stop, 0 until one arrives.
@@ -809,13 +1177,22 @@ func run(_ options: Options) throws -> Int32 {
     usleep(useconds_t(pollInterval * 1_000_000))
     let (current, standingNow, blockersNow) = try withState {
       state, now -> (Ticket?, String, [String]) in
-      guard let current = state.tickets.first(where: { $0.id == id }) else { return (nil, "", []) }
+      guard let current = state.tickets.first(where: { $0.id == id }) else {
+        return (nil, state.recent.last(where: { $0.id == id })?.kind ?? "", [])
+      }
       return (
         current, standing(current, in: state, now: now),
         ahead(of: current, in: state, now: now).map(\.id)
       )
     }
-    guard let current else { throw missing(id) }
+    guard let current else {
+      // A waiting step nested in a preempted request goes with it.
+      if standingNow == "preempted" {
+        say("\(id) was dropped with the request it is nested in, preempted for an urgent request")
+        return 75
+      }
+      throw missing(id)
+    }
     // Said again only when who is ahead changed, not as the times in the text tick.
     if blockersNow != blockers, !current.isRunning { say(standingNow) }
     blockers = blockersNow
@@ -826,7 +1203,14 @@ func run(_ options: Options) throws -> Int32 {
 
   var child: pid_t = 0
   let argv = options.command.map { strdup($0) } + [nil]
-  let spawned = posix_spawnp(&child, options.command[0], nil, nil, argv, environ)
+  // Its own process group, so stopping it also stops what it started, such as the xcodebuild
+  // under a shell script, instead of leaving them running on a slot already given away.
+  var attributes: posix_spawnattr_t?
+  posix_spawnattr_init(&attributes)
+  posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP))
+  posix_spawnattr_setpgroup(&attributes, 0)
+  let spawned = posix_spawnp(&child, options.command[0], nil, &attributes, argv, environ)
+  posix_spawnattr_destroy(&attributes)
   guard spawned == 0 else {
     drop(id, as: "released")
     say("cannot start \(options.command[0]): \(String(cString: strerror(spawned)))")
@@ -841,15 +1225,54 @@ func run(_ options: Options) throws -> Int32 {
   }
   var forwarded: Int32 = 0
   var status: Int32 = 0
+  var preempted = false
+  var warned = false
+  var killAt: Date?
+  var nextLook = Date().addingTimeInterval(pollInterval)
   while true {
     let result = waitpid(child, &status, WNOHANG)
     if result == child { break }
     if result < 0 && errno != EINTR { break }
     if stopSignal != 0 && forwarded != stopSignal {
       forwarded = stopSignal
-      kill(child, stopSignal)
+      kill(-child, stopSignal)
+    }
+    if !preempted, Date() >= nextLook {
+      nextLook = Date().addingTimeInterval(pollInterval)
+      // Unreadable state is no reason to stop the command; the next look tries again.
+      let look = try? withState { state, now -> (Bool, String?) in
+        guard let current = state.tickets.first(where: { $0.id == id }) else {
+          return (state.recent.last(where: { $0.id == id })?.kind == "preempted", nil)
+        }
+        return (false, yieldNotice(current, in: state, now: now))
+      }
+      if let (gone, notice) = look {
+        if let notice, !warned {
+          warned = true
+          say(notice)
+        }
+        if gone {
+          preempted = true
+          say("\(id) was preempted for an urgent request; stopping \(options.command[0])")
+          kill(-child, SIGTERM)
+          killAt = Date().addingTimeInterval(30)
+        }
+      }
+    }
+    if let deadline = killAt, Date() >= deadline {
+      // A command that ignores SIGTERM still gives the slot back.
+      kill(-child, SIGKILL)
+      killAt = nil
     }
     usleep(100_000)
+  }
+  if preempted {
+    // What the command started may still be shutting down; give it the rest of the 30 seconds.
+    let groupDeadline = killAt ?? Date()
+    while kill(-child, 0) == 0, Date() < groupDeadline { usleep(100_000) }
+    kill(-child, SIGKILL)
+    say("\(id) stopped; run it again to take its turn after the urgent request")
+    return 75
   }
   drop(id, as: "released")
   let signal = status & 0x7f
@@ -861,7 +1284,8 @@ func main(_ arguments: [String]) throws -> Int32 {
     throw Failure(
       code: 64,
       message:
-        "usage: resource-queue.sh run|acquire|wait|heartbeat|release|status|capacity|host|prune ..."
+        "usage: resource-queue.sh "
+        + "run|acquire|wait|heartbeat|release|status|capacity|host|pool|prune ..."
     )
   }
   let options = try parse(Array(arguments.dropFirst()))
@@ -880,35 +1304,42 @@ func main(_ arguments: [String]) throws -> Int32 {
     let limit = options.wait ?? 600
     let giveUp = Date().addingTimeInterval(limit)
     while true {
-      let done = try withState { state, now -> Bool in
+      let done = try withState { state, now -> Int32? in
         guard let index = state.tickets.firstIndex(where: { $0.id == id }) else {
-          throw missing(id)
+          throw missing(id, in: state)
         }
         state.tickets[index].heartbeatAt = now
-        grant(&state, now: now)
+        settle(&state, now: now)
         let current = state.tickets[index]
         if current.isRunning || Date() >= giveUp {
           try report(current, in: state, now: now, json: options.json)
         }
-        return current.isRunning
+        guard current.isRunning else { return nil }
+        return current.yieldTo == nil ? 0 : yieldStatus
       }
-      if done { return 0 }
+      if let done { return done }
       guard Date() < giveUp else { return 75 }
       usleep(useconds_t(pollInterval * 1_000_000))
     }
   case "heartbeat":
     let id = try ticketID(options)
     let renew = arguments.contains("--ttl")
-    try withState { state, now in
-      guard let index = state.tickets.firstIndex(where: { $0.id == id }) else { throw missing(id) }
+    return try withState { state, now in
+      guard let index = state.tickets.firstIndex(where: { $0.id == id }) else {
+        throw missing(id, in: state)
+      }
       state.tickets[index].heartbeatAt = now
       if renew { state.tickets[index].ttl = options.ttl }
+      settle(&state, now: now)
       try report(state.tickets[index], in: state, now: now, json: options.json)
+      return state.tickets[index].yieldTo == nil ? 0 : yieldStatus
     }
   case "release":
     let id = try ticketID(options)
     try withState { state, now in
-      guard let index = state.tickets.firstIndex(where: { $0.id == id }) else { throw missing(id) }
+      guard let index = state.tickets.firstIndex(where: { $0.id == id }) else {
+        throw missing(id, in: state)
+      }
       let ticket = state.tickets[index]
       guard options.force || ticket.session == options.session else {
         throw Failure(
@@ -924,7 +1355,7 @@ func main(_ arguments: [String]) throws -> Int32 {
       record(
         options.force && ticket.session != options.session ? "force_released" : "released",
         ticket, in: &state, now: now)
-      grant(&state, now: now)
+      settle(&state, now: now)
       let next = state.tickets.filter { $0.grantedAt == now }.map {
         "\($0.id) \(whoShort($0))\(quoted($0.label))"
       }
@@ -946,6 +1377,8 @@ func main(_ arguments: [String]) throws -> Int32 {
     }
   case "host":
     try host(options)
+  case "pool":
+    try pool(options)
   case "prune":
     let dropped = try withState { state, now in
       state.recent.filter { $0.at == now }

@@ -4,6 +4,18 @@ Notable changes to Apple Platform Engineer, in the format of [Keep a Changelog](
 
 ## [Unreleased]
 
+### Added
+
+- **Preemption in the resource queue** (`agent-harness`, [resource queue](skills/agent-harness/references/resource-queue.md#preemption-making-way-for-an-urgent-request)). An `urgent` request only went to the front of the line and still waited for a long build or test run to end. When every slot of a key it needs is taken, it now asks the fewest running `normal` or `low` requests of other sessions to make way: `heartbeat` and `wait` exit 76 and `status` and the session status summary mark the holder. A holder that does not release within `APE_QUEUE_PREEMPT_SECONDS` (120) is taken back as `preempted` with its nested requests, and a `run` wrapper stops its command and exits 75. `urgent` and `high` holders and requests queued with `--no-preempt` are never asked, and an ask lapses when the `urgent` request leaves.
+
+- **`resource-queue.sh pool`: the Simulator pool by platform** (`agent-harness`, [see the pool](skills/agent-harness/references/resource-queue.md#see-the-pool-pool)). Sessions had to read `simctl list` and `status` side by side to learn which device was free, and nothing showed how far the host had drifted from one device per type. `pool` lists the available devices by platform and runtime with each device's state, holder and waiters, and marks a second device of one type on a runtime, a device named for a task and a booted device no request holds. On the Mac this was built on it found 28 devices, seven of them iPhone 18 Pro on one runtime and two booted with no holder. It only reads.
+
+### Migration
+
+- **Update every installed copy before relying on preemption.** Each script revision compiles to its own binary, but all of them share one queue state. An older plugin, worktree or harness binary that reads and writes the state drops the new `no_preempt`, `yield_to` and `yield_by` fields: a `--no-preempt` request becomes preemptible, and every ask starts over with a fresh grace, so an `urgent` request can wait for good while an older binary touches the queue more often than every 120 seconds.
+- **Private harnesses: re-observe the skill bundle.** `agent-harness` changes (its queue script, reference and the verifier's tests), so re-derive `expected_bundle_sha256` as the 2.0.0-beta.12 Migration item describes.
+- **Treat exit 76 from `heartbeat` and `wait` as "make way".** A script that holds a ticket under `set -e` now stops at 76 when an `urgent` request asks for its slot; release at a safe point and acquire again, or queue the step with `--no-preempt` when it must not stop.
+
 ### Changed
 
 - **Field lessons for live model evaluations** (`apple-ai-evaluation`). A new [reference](skills/apple-ai-evaluation/references/field-lessons.md) records what one on-device prompt evaluation on the `Evaluations` framework found: the iOS Simulator cannot run the on-device model, so live runs go to a Mac destination; production fallbacks score errors as answers unless the subject throws; a reason-first field exposed an ambiguous 12-hour time and a strong first-item bias that answering by name fixed; code guards need a separate model-only metric; and per-group metrics need a custom evaluator because the builder has no loops.

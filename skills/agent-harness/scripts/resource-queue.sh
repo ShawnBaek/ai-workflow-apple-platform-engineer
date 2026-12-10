@@ -1,6 +1,6 @@
 #!/bin/sh
 # Host-wide priority queue for shared build, test, Simulator and design resources:
-# resource-queue.sh run|acquire|wait|heartbeat|release|status|capacity|host|prune ...
+# resource-queue.sh run|acquire|wait|heartbeat|release|status|pool|capacity|host|prune ...
 # resource_queue.swift, compiled once per script revision into a fixed cache folder, holds the
 # commands; references/resource-queue.md says how a session uses them.
 

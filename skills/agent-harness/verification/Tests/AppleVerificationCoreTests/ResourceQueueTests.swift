@@ -353,6 +353,215 @@ private struct Queue {
   #expect(lines == ["first-start", "first-end", "second-start", "second-end"])
 }
 
+@Test func anUrgentRequestAsksTheLowestHolderToMakeWayThenTakesItsSlot() throws {
+  let queue = try Queue(["APE_QUEUE_PREEMPT_SECONDS": "2"])
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let normal = try queue.acquire(["-r", "heavy", "--session", "a"])
+  let low = try queue.acquire(["-r", "heavy", "--session", "b", "-p", "low"])
+  #expect(normal.running && !low.running)
+  #expect(try queue.call(["capacity", "heavy", "2"]).exitCode == 0)
+  try queue.eventually { try queue.ids("running").count == 2 }
+  let urgent = try queue.acquire(["-r", "heavy", "--session", "u", "-p", "urgent"])
+  #expect(!urgent.running)
+
+  // Only one slot is short, so only the lowest holder is asked; the other keeps running.
+  let asked = try queue.call(["heartbeat", low.id])
+  #expect(asked.exitCode == 76)
+  #expect(asked.stdout.contains("must make way for urgent \(urgent.id)"))
+  #expect(try queue.call(["heartbeat", normal.id]).exitCode == 0)
+  let running = try #require(try queue.status()["running"] as? [[String: Any]])
+  #expect(running.first { $0["id"] as? String == low.id }?["yield_to"] as? String == urgent.id)
+  #expect(running.first { $0["id"] as? String == normal.id }?["yield_to"] == nil)
+
+  // It does not release, so the queue takes it back once the grace period ends.
+  try queue.eventually { try queue.ids("running").contains(urgent.id) }
+  #expect(Set(try queue.ids("running")) == [normal.id, urgent.id])
+  let gone = try queue.call(["heartbeat", low.id])
+  #expect(gone.exitCode == 69)
+  #expect(gone.stderr.contains("preempted"))
+  let recent = try #require(try queue.status()["recent"] as? [[String: Any]])
+  #expect(
+    recent.contains { $0["event"] as? String == "preempted" && $0["id"] as? String == low.id })
+}
+
+@Test func protectedHoldersAreNeverAskedAndAnAskLapsesWithItsUrgentRequest() throws {
+  let queue = try Queue(["APE_QUEUE_PREEMPT_SECONDS": "600"])
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let kept = try queue.acquire(["-r", "sketch", "--session", "a", "--no-preempt"])
+  let high = try queue.acquire(["-r", "archive", "--session", "b", "-p", "high"])
+  let mine = try queue.acquire(["-r", "heavy", "--session", "u"])
+  let other = try queue.acquire(["-r", "simulator:aaaa", "--session", "c"])
+  #expect(kept.running && high.running && mine.running && other.running)
+  _ = try queue.acquire(["-r", "sketch", "--session", "u", "-p", "urgent"])
+  _ = try queue.acquire(["-r", "archive", "--session", "u", "-p", "urgent"])
+  // A session never preempts itself.
+  _ = try queue.acquire(["-r", "heavy", "--session", "u", "-p", "urgent"])
+  for holder in [kept, high, mine] {
+    #expect(try queue.call(["heartbeat", holder.id]).exitCode == 0)
+  }
+
+  // An urgent request that needs two keys asks only when it can have both.
+  let both = try queue.acquire([
+    "-r", "simulator:aaaa", "-r", "sketch", "--session", "v", "-p", "urgent",
+  ])
+  #expect(try queue.call(["heartbeat", other.id]).exitCode == 0)
+  #expect(try queue.call(["release", both.id, "--session", "v"]).exitCode == 0)
+
+  let alone = try queue.acquire(["-r", "simulator:aaaa", "--session", "w", "-p", "urgent"])
+  #expect(try queue.call(["heartbeat", other.id]).exitCode == 76)
+  #expect(try queue.call(["release", alone.id, "--session", "w"]).exitCode == 0)
+  #expect(try queue.call(["heartbeat", other.id]).exitCode == 0)
+  let running = try #require(try queue.status()["running"] as? [[String: Any]])
+  #expect(running.allSatisfy { $0["yield_to"] == nil })
+}
+
+@Test func anUrgentRequestAsksNoHolderItDoesNotNeed() throws {
+  let queue = try Queue(["APE_QUEUE_PREEMPT_SECONDS": "600"])
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  #expect(try queue.call(["capacity", "heavy", "2"]).exitCode == 0)
+  let both = try queue.acquire(["-r", "heavy", "-r", "simulator:cccc", "--session", "a"])
+  let shorter = try queue.acquire(["-r", "heavy", "--session", "b"])
+  #expect(both.running && shorter.running)
+
+  // Key by key it would pick the shorter run for `heavy`, but the holder of both keys frees both.
+  let urgent = try queue.acquire([
+    "-r", "heavy", "-r", "simulator:cccc", "--session", "u", "-p", "urgent",
+  ])
+  #expect(!urgent.running)
+  #expect(try queue.call(["heartbeat", both.id]).exitCode == 76)
+  #expect(try queue.call(["heartbeat", shorter.id]).exitCode == 0)
+  #expect(try queue.call(["release", urgent.id, "--session", "u"]).exitCode == 0)
+
+  // An earlier urgent request that cannot get a key keeps its place on the others, so a later
+  // one asking for them would free a slot the earlier one takes and leaves idle.
+  let kept = try queue.acquire(["-r", "sketch", "--session", "k", "--no-preempt"])
+  #expect(kept.running)
+  let first = try queue.acquire([
+    "-r", "simulator:cccc", "-r", "sketch", "--session", "u1", "-p", "urgent",
+  ])
+  let second = try queue.acquire(["-r", "simulator:cccc", "--session", "u2", "-p", "urgent"])
+  #expect(!first.running && !second.running)
+  #expect(try queue.call(["heartbeat", both.id]).exitCode == 0)
+}
+
+@Test func aPreemptedRunAlsoStopsWhatItsCommandStarted() throws {
+  let queue = try Queue(["APE_QUEUE_PREEMPT_SECONDS": "1"])
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let pidFile = queue.home.appendingPathComponent("grandchild.pid")
+  let script = try queue.start([
+    "-r", "heavy", "--session", "a", "--", "/bin/sh", "-c",
+    "/bin/sleep 600 & echo $! > '\(pidFile.path)'; wait",
+  ])
+  defer { script.terminate() }
+  try queue.eventually { FileManager.default.fileExists(atPath: pidFile.path) }
+  try queue.eventually {
+    (try? String(contentsOf: pidFile, encoding: .utf8))?.contains("\n") == true
+  }
+  let text = try String(contentsOf: pidFile, encoding: .utf8)
+  let grandchild = try #require(Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+  _ = try queue.acquire(["-r", "heavy", "--session", "u", "-p", "urgent"])
+  script.waitUntilExit()
+  #expect(script.terminationStatus == 75)
+  try queue.eventually { kill(grandchild, 0) != 0 }
+}
+
+@Test func aPreemptedRunStopsItsCommandAndItsNestedStepsGoWithIt() throws {
+  let queue = try Queue(["APE_QUEUE_PREEMPT_SECONDS": "1"])
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let sleeper = try queue.start(["-r", "heavy", "--session", "a", "--", "/bin/sleep", "600"])
+  defer { sleeper.terminate() }
+  try queue.eventually {
+    ((try queue.status()["running"] as? [[String: Any]])?.first?["pids"] as? [Int])?.count == 2
+  }
+  let urgent = try queue.acquire(["-r", "heavy", "--session", "u", "-p", "urgent"])
+  sleeper.waitUntilExit()
+  #expect(sleeper.terminationStatus == 75)
+  try queue.eventually { try queue.ids("running") == [urgent.id] }
+
+  let parent = try queue.acquire(["-r", "simulator:bbbb", "--session", "b"])
+  let step = try queue.acquire([
+    "-r", "simulator:bbbb", "-r", "sketch", "--session", "b", "--in", parent.id,
+  ])
+  #expect(parent.running && step.running)
+  _ = try queue.acquire(["-r", "simulator:bbbb", "--session", "v", "-p", "urgent"])
+  try queue.eventually { !(try queue.ids("running").contains(parent.id)) }
+  #expect(!(try queue.ids("running").contains(step.id)))
+  #expect(try queue.call(["heartbeat", step.id]).exitCode == 69)
+}
+
+@Test func thePoolListsDevicesByPlatformWithTheirHoldersAndMarksWhatThePoolRulesDiscourage()
+  throws
+{
+  var queue = try Queue()
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let listing = queue.home.appendingPathComponent("simctl.json")
+  let runtime = "com.apple.CoreSimulator.SimRuntime."
+  let type = "com.apple.CoreSimulator.SimDeviceType."
+  let devices: [String: Any] = [
+    "devices": [
+      runtime + "iOS-26-0": [
+        [
+          "udid": "AAAA-1", "name": "iPhone 17 Pro", "state": "Booted", "isAvailable": true,
+          "deviceTypeIdentifier": type + "iPhone-17-Pro",
+        ],
+        [
+          "udid": "AAAA-2", "name": "agent-checkout iPhone 17 Pro", "state": "Booted",
+          "isAvailable": true, "deviceTypeIdentifier": type + "iPhone-17-Pro",
+        ],
+        [
+          "udid": "AAAA-3", "name": "iPad Pro 11-inch (M5)", "state": "Shutdown",
+          "isAvailable": true, "deviceTypeIdentifier": type + "iPad-Pro-11-inch-M5-12GB",
+        ],
+        [
+          "udid": "AAAA-4", "name": "Gone", "state": "Shutdown", "isAvailable": false,
+          "deviceTypeIdentifier": type + "iPhone-17-Pro",
+        ],
+      ],
+      runtime + "watchOS-26-0": [
+        [
+          "udid": "BBBB-1", "name": "Apple Watch Series 11 (46mm)", "state": "Shutdown",
+          "isAvailable": true, "deviceTypeIdentifier": type + "Apple-Watch-Series-11-46mm",
+        ]
+      ],
+    ]
+  ]
+  try JSONSerialization.data(withJSONObject: devices).write(to: listing)
+  queue.environment["APE_QUEUE_SIMCTL_JSON"] = listing.path
+  let holder = try queue.acquire([
+    "-r", "simulators", "-r", "simulator:AAAA-1", "--session", "a", "--label", "checkout UI",
+  ])
+  let waiter = try queue.acquire(["-r", "simulators", "-r", "simulator:AAAA-1", "--session", "b"])
+  #expect(holder.running && !waiter.running)
+
+  let result = try queue.call(["pool", "--json"])
+  try #require(result.exitCode == 0, "\(result.stderr)")
+  let object = try #require(
+    JSONSerialization.jsonObject(with: Data(result.stdout.utf8)) as? [String: Any])
+  #expect(object["booted"] as? Int == 2)
+  let listed = try #require(object["devices"] as? [[String: Any]])
+  func device(_ udid: String) -> [String: Any]? { listed.first { $0["udid"] as? String == udid } }
+  #expect(listed.count == 4)
+  #expect(device("AAAA-4") == nil)
+  #expect((device("AAAA-1")?["holder"] as? [String: Any])?["id"] as? String == holder.id)
+  #expect(device("AAAA-1")?["waiting"] as? [String] == [waiter.id])
+  #expect(device("AAAA-1")?["platform"] as? String == "iOS")
+  #expect(device("AAAA-1")?["runtime"] as? String == "26.0")
+  #expect((device("AAAA-1")?["notes"] as? [String])?.contains("named for a task") == false)
+  let second = try #require(device("AAAA-2")?["notes"] as? [String])
+  #expect(second.contains("named for a task"))
+  #expect(second.contains("booted, no request holds it"))
+  #expect(second.contains { $0.hasPrefix("second iPhone 17 Pro") })
+  #expect(device("AAAA-3")?["notes"] as? [String] == [])
+  #expect(device("BBBB-1")?["notes"] as? [String] == [])
+
+  let watch = try queue.call(["pool", "--platform", "watchOS"])
+  #expect(watch.exitCode == 0)
+  #expect(watch.stdout.contains("watchOS 26.0") && !watch.stdout.contains("iOS 26.0"))
+  let text = try queue.call(["pool"])
+  #expect(text.stdout.contains("held by \(holder.id)"))
+  #expect(text.stdout.contains("1 waiting"))
+}
+
 @Test func anUnreadableOrCorruptStateIsAnErrorNotAnEmptyQueue() throws {
   let queue = try Queue()
   defer { try? FileManager.default.removeItem(at: queue.home) }

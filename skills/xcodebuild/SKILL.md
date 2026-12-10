@@ -101,7 +101,10 @@ and x86_64); use it only when no compatible Simulator exists.
    first when it is installed or its state is unknown: the install replaces
    that app and can migrate its data.
 3. Simulators are a shared pool that sessions take turns on, not a device per
-   task. Hold the device's [resource queue](../agent-harness/references/resource-queue.md)
+   task. `resource-queue.sh pool` shows the pool by platform with each device's
+   holder and waiters, and marks duplicates and booted devices no request holds
+   ([see the pool](../agent-harness/references/resource-queue.md#see-the-pool-pool));
+   read it with the inventory to pick a free or already booted device. Hold the device's [resource queue](../agent-harness/references/resource-queue.md)
    ticket (`simulators` and `simulator:<UDID>`; in a guarded run also its
    lease) from the first boot or install to the last step, run each build or
    test step inside it with `run --in <ticket>`, then release it.
