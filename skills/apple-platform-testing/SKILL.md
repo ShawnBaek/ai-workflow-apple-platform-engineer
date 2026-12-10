@@ -44,7 +44,7 @@ app-owned automation paths; use label/value/traits when those accessibility
 semantics are themselves the contract, not as a fragile substitute for an
 identifier.
 
-Read [XCTest and UI automation practice](references/xctest-and-ui-automation.md) before changing UI/performance tests or interpreting results.
+Read [XCTest and UI automation practice](references/xctest-and-ui-automation.md) before changing UI/performance tests or interpreting results. It also covers naming each UI step with a screenshot, reading a result bundle with `xcresulttool`, and leaving the Simulator's settings as the run found them.
 
 Read [UI and end-to-end test architecture](references/ui-test-architecture.md) before adding UI or E2E tests or the app code that prepares their launch. Test support sits behind one composition-root seam that Release does not compile; a named, strictly parsed scenario sets each launch's whole state; permission prompts never block a test that is not about them; and E2E tests stay limited to journeys across a real service boundary.
 
