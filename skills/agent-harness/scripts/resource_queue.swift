@@ -522,7 +522,9 @@ func outsideProcesses(_ state: inout QueueState, now: Double) -> [OutsideProcess
       pid: entry.pid, started: entry.started, name: entry.name, arguments: given,
       simulators: runsTests(given) ? destinations(in: given).ids.map { "simulator:" + $0 } : [],
       counted: now - Double(entry.started) < outsideLimit,
-      idle: now - seen.activeAt > outsideIdle, orphaned: entry.parent == 1)
+      // Only an orphan can be idle: a live test run's app and runner work under the Simulator's
+      // launchd, not under xcodebuild, so its own tree can sit still while the suite runs.
+      idle: entry.parent == 1 && now - seen.activeAt > outsideIdle, orphaned: entry.parent == 1)
   }
   state.outsideActivity = activity.isEmpty ? nil : activity
   return outside
@@ -598,8 +600,7 @@ func record(
   _ given: String, _ ticket: Ticket, in state: inout QueueState, now: Double,
   detail: String? = nil
 ) {
-  // A request released while it was asked to make way made way.
-  let kind = given == "released" && ticket.yieldTo != nil ? "yielded" : given
+  let kind = given
   let madeWay = kind == "preempted" || kind == "yielded"
   state.recent.append(
     Event(
@@ -1138,16 +1139,18 @@ func newTicket(
     cwd: FileManager.default.currentDirectoryPath, enqueuedAt: now, grantedAt: nil,
     heartbeatAt: now, ttl: options.ttl, processes: processes, parent: options.parent,
     keep: options.keep ? true : nil)
-  // The same work queued again after it made way keeps its place and queue time, instead of
-  // starting at the back each time an `urgent` request asks.
+  // The same labelled work queued again after it made way keeps its place, instead of starting
+  // at the back each time an `urgent` request asks. It keeps its order, not its queue time, so
+  // the place does not also age it.
   let wanted = Set(options.resources)
-  if let index = state.recent.lastIndex(where: {
-    ($0.kind == "preempted" || $0.kind == "yielded") && $0.detail == nil
-      && $0.session == options.session && $0.label == options.label
-      && Set($0.resources) == wanted && now - $0.at < placeKept
-  }), let sequence = state.recent[index].sequence {
+  if !options.label.isEmpty,
+    let index = state.recent.lastIndex(where: {
+      ($0.kind == "preempted" || $0.kind == "yielded") && $0.detail == nil
+        && $0.session == options.session && $0.label == options.label
+        && Set($0.resources) == wanted && now - $0.at < placeKept
+    }), let sequence = state.recent[index].sequence
+  {
     ticket.sequence = sequence
-    ticket.enqueuedAt = state.recent[index].enqueuedAt ?? now
     ticket.yields = state.recent[index].yields
     state.recent[index].detail = "queued again as \(ticket.id)"
     say("keeps the place of \(state.recent[index].id), which made way for an urgent request")
@@ -1940,7 +1943,11 @@ func main(_ arguments: [String]) throws -> Int32 {
       }
       state.tickets.remove(at: index)
       record(
-        options.force && ticket.session != options.session ? "force_released" : "released",
+        options.force && ticket.session != options.session
+          ? "force_released"
+          // Released by its owner while asked to make way: it made way. A `run` whose command
+          // ended while asked finished its work instead, and is recorded as released.
+          : ticket.yieldTo != nil ? "yielded" : "released",
         ticket, in: &state, now: now)
       settle(&state, now: now)
       let next = state.tickets.filter { $0.grantedAt == now }.map {

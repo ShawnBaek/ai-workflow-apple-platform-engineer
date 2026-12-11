@@ -680,6 +680,18 @@ private func standInProgram(_ name: String, in queue: Queue) throws -> URL {
   return program
 }
 
+/// Starts the stand-in from a shell that exits at once, so launchd adopts it, as it adopts a
+/// WebDriverAgent runner whose driver died. Stop it with the returned pid.
+private func orphanedStandIn(_ program: URL, destination: String) throws -> pid_t {
+  let started = try HarnessRuntime.run(
+    executable: "/bin/sh",
+    arguments: [
+      "-c", "\"$0\" test -destination \"$1\" >/dev/null 2>&1 & echo $!", program.path,
+      destination,
+    ], timeout: 30)
+  return try #require(pid_t(started.stdout.trimmingCharacters(in: .whitespacesAndNewlines)))
+}
+
 private func standIn(_ program: URL, destination: String) throws -> Process {
   let process = Process()
   process.executableURL = program
@@ -860,9 +872,17 @@ private func standIn(_ program: URL, destination: String) throws -> Process {
   defer { try? FileManager.default.removeItem(at: queue.home) }
   let device = "EEEEEEEE-0000-4000-8000-000000000004"
   let program = try standInProgram("apefakeidle", in: queue)
+  // A working test run whose own tree sits still is never idle: only an orphan is.
+  let working = try standIn(program, destination: "platform=iOS Simulator,id=\(device)")
+  try queue.eventually {
+    (try queue.status()["outside"] as? [[String: Any]] ?? []).first?["counted"] as? Bool == true
+  }
+  #expect((try queue.status()["outside"] as? [[String: Any]])?.first?["idle"] as? Bool == false)
+  working.terminate()
+  working.waitUntilExit()
   // The stand-in sleeps, as a WebDriverAgent runner left behind by a dead driver does.
-  let runner = try standIn(program, destination: "platform=iOS Simulator,id=\(device)")
-  defer { runner.terminate() }
+  let runner = try orphanedStandIn(program, destination: "platform=iOS Simulator,id=\(device)")
+  defer { kill(runner, SIGTERM) }
   try queue.eventually {
     (try queue.status()["outside"] as? [[String: Any]] ?? []).first?["idle"] as? Bool == true
   }
@@ -901,7 +921,7 @@ private func standIn(_ program: URL, destination: String) throws -> Process {
   #expect(Date().timeIntervalSince(started) < 50)
   #expect(
     (try queue.status()["recent"] as? [[String: Any]] ?? []).contains {
-      $0["kind"] as? String == "deadlock"
+      $0["event"] as? String == "deadlock"
     })
 }
 
