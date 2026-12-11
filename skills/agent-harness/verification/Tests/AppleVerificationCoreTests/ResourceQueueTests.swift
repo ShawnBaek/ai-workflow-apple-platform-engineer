@@ -683,7 +683,7 @@ private func standInProgram(_ name: String, in queue: Queue) throws -> URL {
 private func standIn(_ program: URL, destination: String) throws -> Process {
   let process = Process()
   process.executableURL = program
-  process.arguments = ["-destination", destination]
+  process.arguments = ["test", "-destination", destination]
   process.standardOutput = FileHandle.nullDevice
   process.standardError = FileHandle.nullDevice
   try process.run()
@@ -751,8 +751,9 @@ private func standIn(_ program: URL, destination: String) throws -> Process {
   let high = try queue.acquire(["-r", "simulator:C", "--session", "c", "-p", "high"])
   let sketch = try queue.acquire(["-r", "sketch", "--session", "d"])
   let nested = try queue.acquire(["-r", "simulator:E", "--session", "a", "--in", first.id])
+  let urgent = try queue.acquire(["-r", "simulator:F", "--session", "f", "-p", "urgent"])
   #expect(!normal.running)
-  #expect(high.running && sketch.running && nested.running)
+  #expect(high.running && sketch.running && nested.running && urgent.running)
   let waiting = try #require(try queue.status()["waiting"] as? [[String: Any]])
   #expect(waiting.first?["held_back"] as? String == "memory pressure critical")
   #expect(try queue.status()["held_back"] as? String == "memory pressure critical")
@@ -775,10 +776,10 @@ private func standIn(_ program: URL, destination: String) throws -> Process {
   let holder = try queue.acquire(["-r", "simulator:\(device)", "--session", "a"])
   #expect(holder.running)
   let command = [
-    "--", "/bin/sh", "-c", "exit 0", "xcodebuild", "-destination",
+    "--", "/bin/sh", "-c", "exit 0", "xcodebuild", "test", "-destination",
     "platform=iOS Simulator,id=\(device)",
   ]
-  // The device is taken, so the build waits for it although it named only `heavy`.
+  // The device is taken, so the test run waits for it although it named only `heavy`.
   let waited = try queue.call(["run", "-r", "heavy", "--session", "b", "--wait", "1s"] + command)
   #expect(waited.exitCode == 75)
   #expect(waited.stderr.contains("also takes simulator:\(device.lowercased()) and simulators"))
@@ -787,8 +788,140 @@ private func standIn(_ program: URL, destination: String) throws -> Process {
   #expect(unchecked.exitCode == 0)
   let byName = try queue.call([
     "run", "-r", "heavy", "--session", "b", "--", "/bin/sh", "-c", "exit 0", "xcodebuild",
-    "-destination", "platform=iOS Simulator,name=iPhone 17",
+    "test", "-destination", "platform=iOS Simulator,name=iPhone 17",
   ])
   #expect(byName.exitCode == 0)
   #expect(byName.stderr.contains("names its device by name"))
+}
+
+@Test func aBuildTakesNoSimulatorAndASessionKeepsTheDeviceItHolds() throws {
+  let queue = try Queue()
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let device = "DDDDDDDD-0000-4000-8000-000000000003"
+  let holder = try queue.acquire([
+    "-r", "simulators", "-r", "simulator:\(device)", "--session", "a",
+  ])
+  #expect(holder.running)
+  // A build names the device without using it: it waits for `heavy` only.
+  let build = try queue.call([
+    "run", "-r", "heavy", "--session", "b", "--wait", "5s", "--", "/bin/sh", "-c", "exit 0",
+    "xcodebuild", "build", "-destination", "platform=iOS Simulator,id=\(device)",
+  ])
+  #expect(build.exitCode == 0)
+  #expect(!build.stderr.contains("also takes"))
+  // The session holding the device runs its tests without `--in` instead of waiting for itself.
+  let ownTests = try queue.call([
+    "run", "-r", "heavy", "--session", "a", "--wait", "5s", "--", "/bin/sh", "-c", "exit 0",
+    "xcodebuild", "test", "-destination", "platform=iOS Simulator,id=\(device)",
+  ])
+  #expect(ownTests.exitCode == 0)
+  #expect(!ownTests.stderr.contains("also takes"))
+}
+
+@Test func aNestedNoPreemptStepShieldsTheTicketItRunsIn() throws {
+  let queue = try Queue()
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let parent = try queue.acquire(["-r", "heavy", "--session", "s"])
+  let upload = try queue.acquire([
+    "-r", "archive:app", "--session", "s", "--in", parent.id, "--no-preempt",
+  ])
+  #expect(parent.running && upload.running)
+  let urgent = try queue.acquire(["-r", "heavy", "--session", "u", "-p", "urgent"])
+  #expect(!urgent.running)
+  // Taking the parent back would take the upload with it, so nobody is asked.
+  #expect(try queue.call(["heartbeat", parent.id, "--session", "s"]).exitCode == 0)
+  let running = try #require(try queue.status()["running"] as? [[String: Any]])
+  #expect(running.allSatisfy { $0["yield_to"] == nil })
+  // Once the step ends, the parent is asked as usual.
+  #expect(try queue.call(["release", upload.id, "--session", "s"]).exitCode == 0)
+  #expect(try queue.call(["heartbeat", parent.id, "--session", "s"]).exitCode == 76)
+}
+
+@Test func anUrgentRequestAsksNoHolderWhoseSlotAnOutsideBuildWouldTake() throws {
+  let queue = try Queue(["APE_QUEUE_WATCH": "apefakeoffset"])
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  // An `acquire` holder without a process cancels one outside build, which may be its own.
+  let holder = try queue.acquire(["-r", "heavy", "--session", "a"])
+  #expect(holder.running)
+  let program = try standInProgram("apefakeoffset", in: queue)
+  let build = try standIn(program, destination: "generic/platform=iOS")
+  defer { build.terminate() }
+  try queue.eventually {
+    (try queue.status()["outside"] as? [[String: Any]] ?? []).count == 1
+  }
+  let urgent = try queue.acquire(["-r", "heavy", "--session", "u", "-p", "urgent"])
+  #expect(!urgent.running)
+  // Taking the holder back would hand its slot to the outside build, not to the urgent request.
+  #expect(try queue.call(["heartbeat", holder.id, "--session", "a"]).exitCode == 0)
+}
+
+@Test func anIdleBuildOutsideTheQueueKeepsItsSimulatorButGivesUpHeavy() throws {
+  let queue = try Queue(["APE_QUEUE_WATCH": "apefakeidle", "APE_QUEUE_OUTSIDE_IDLE_SECONDS": "0"])
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let device = "EEEEEEEE-0000-4000-8000-000000000004"
+  let program = try standInProgram("apefakeidle", in: queue)
+  // The stand-in sleeps, as a WebDriverAgent runner left behind by a dead driver does.
+  let runner = try standIn(program, destination: "platform=iOS Simulator,id=\(device)")
+  defer { runner.terminate() }
+  try queue.eventually {
+    (try queue.status()["outside"] as? [[String: Any]] ?? []).first?["idle"] as? Bool == true
+  }
+  let outside = try #require((try queue.status()["outside"] as? [[String: Any]])?.first)
+  #expect(outside["keys"] as? [String] == ["simulator:" + device.lowercased()])
+  let heavy = try queue.acquire(["-r", "heavy", "--session", "a"])
+  let sameDevice = try queue.acquire(["-r", "simulator:\(device)", "--session", "b"])
+  #expect(heavy.running && !sameDevice.running)
+}
+
+@Test func aRunInsideARunIsNestedByItsProcess() throws {
+  let queue = try Queue()
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  // The script a `run` starts asks for the slot its own request holds, without `--in`.
+  let result = try queue.call([
+    "run", "-r", "heavy", "--session", "s", "--wait", "20s", "--", "/bin/sh", queueScript.path,
+    "run", "-r", "heavy", "--session", "s", "--wait", "20s", "--", "/bin/sh", "-c", "exit 0",
+  ])
+  #expect(result.exitCode == 0, "\(result.stderr)")
+  #expect(result.stderr.contains("nested in q-"))
+}
+
+@Test func aRunInsideAnotherSessionsRunEndsAtOnceAsADeadlock() throws {
+  let queue = try Queue()
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  // Another session cannot nest in the outer request, so the inner one would wait for the slot
+  // of the request that waits for it; the queue ends it at once instead of after its `--wait`.
+  let started = Date()
+  let result = try queue.call([
+    "run", "-r", "heavy", "--session", "outer", "--wait", "20s", "--", "/bin/sh",
+    queueScript.path, "run", "-r", "heavy", "--session", "inner", "--wait", "60s", "--",
+    "/bin/sh", "-c", "exit 0",
+  ])
+  #expect(result.exitCode == 75)
+  #expect(result.stderr.contains("closed a wait cycle"), "\(result.stderr)")
+  #expect(Date().timeIntervalSince(started) < 50)
+  #expect(
+    (try queue.status()["recent"] as? [[String: Any]] ?? []).contains {
+      $0["kind"] as? String == "deadlock"
+    })
+}
+
+@Test func workThatMadeWayKeepsItsPlaceAndIsAskedOnlyUpToTheLimit() throws {
+  let queue = try Queue(["APE_QUEUE_PREEMPT_LIMIT": "1"])
+  defer { try? FileManager.default.removeItem(at: queue.home) }
+  let work = try queue.acquire(["-r", "heavy", "--session", "a", "--label", "work"])
+  let later = try queue.acquire(["-r", "heavy", "--session", "b", "--label", "later"])
+  let urgent = try queue.acquire(["-r", "heavy", "--session", "u", "-p", "urgent"])
+  #expect(work.running && !later.running && !urgent.running)
+  #expect(try queue.call(["heartbeat", work.id, "--session", "a"]).exitCode == 76)
+  #expect(try queue.call(["release", work.id, "--session", "a"]).exitCode == 0)
+  #expect(try queue.ids("running") == [urgent.id])
+  // Queued again, the same work goes ahead of the request that came after it.
+  let again = try queue.acquire(["-r", "heavy", "--session", "a", "--label", "work"])
+  #expect(try queue.ids("waiting") == [again.id, later.id])
+  #expect(try queue.call(["release", urgent.id, "--session", "u"]).exitCode == 0)
+  #expect(try queue.ids("running") == [again.id])
+  // It made way once, the limit here, so a new urgent request waits instead of asking again.
+  let next = try queue.acquire(["-r", "heavy", "--session", "v", "-p", "urgent"])
+  #expect(!next.running)
+  #expect(try queue.call(["heartbeat", again.id, "--session", "a"]).exitCode == 0)
 }

@@ -38,21 +38,30 @@ import Foundation
 // `status`, and has `APE_QUEUE_PREEMPT_SECONDS` (120) to release at a safe point. After that
 // the queue takes the request back as `preempted`, with every request nested in it; a `run`
 // wrapper then stops its command with SIGTERM and exits 75. A request queued with `--no-preempt`,
-// and any `urgent` or `high` one, is never asked. The ask lapses when the `urgent` request no
-// longer needs the slot.
+// one a nested `--no-preempt` step runs in, and any `urgent` or `high` one, is never asked. The
+// ask lapses when the `urgent` request no longer needs the slot.
 //
 // Outside the queue: every pass also reads the Mac. A watched process (`APE_QUEUE_WATCH`, default
 // `xcodebuild`) that no request's process started takes a `heavy` slot, less one for each running
-// `heavy` request without a process (an `acquire` holder may run it), and the Simulator its
-// `-destination id=` names when no request holds that device. One running longer than
-// `APE_QUEUE_OUTSIDE_MAX_SECONDS` (2h) is shown but not counted, as likely stuck. While memory
-// pressure is critical (`APE_QUEUE_HOLD_BACK=warning`: warning too) or the thermal state is
-// serious, a waiting `normal` or `low`
-// request for `heavy` or a Simulator is held back as long as something already runs on those keys;
-// aging lifts it to `high` and past the hold. `APE_QUEUE_HOLD_BACK=0` turns the hold off.
+// `heavy` request without a process (an `acquire` holder may run it), and, when it runs tests,
+// the Simulator its `-destination id=` names if no request holds that device. One whose process
+// tree used under 5% of a core for `APE_QUEUE_OUTSIDE_IDLE_SECONDS` (5m), such as a WebDriverAgent runner
+// left behind, keeps only its Simulator; one running longer than `APE_QUEUE_OUTSIDE_MAX_SECONDS`
+// (2h) is shown but not counted, as likely stuck. While
+// memory pressure is critical (`APE_QUEUE_HOLD_BACK=warning`: warning too) or the thermal state
+// is serious, a waiting `normal` or `low` request for `heavy` or a Simulator is held back as long
+// as something already runs on those keys; aging lifts it one level per step until it passes at
+// `high`. `APE_QUEUE_HOLD_BACK=0` turns the hold off.
 //
-// `run` reads an xcodebuild command's `-destination id=<UDID>` and also takes
-// `simulator:<UDID>` and `simulators`, unless `--no-auto-sim`.
+// `run` reads an xcodebuild test run's `-destination id=<UDID>` (a `test` or
+// `test-without-building` action) and also takes `simulator:<UDID>` and `simulators`, except a
+// device this session already holds, unless `--no-auto-sim`.
+//
+// Deadlocks and starvation: a request gets all its keys or none. A request made by a process a
+// running request of the same session started is nested in it; another session's ends at once as
+// `deadlock`, the youngest waiting request of the cycle. Work that made way keeps its place for an
+// hour when queued again with the same resources and label, and is asked at most
+// `APE_QUEUE_PREEMPT_LIMIT` (2) times.
 //
 // Every command first drops the requests whose owner is gone, then grants what became free:
 //   - a `run` request lives while its wrapper or its command is alive (pid and start time);
@@ -81,7 +90,7 @@ import Foundation
 
 // MARK: - Model
 
-struct ProcessIdentity: Codable, Equatable {
+struct ProcessIdentity: Codable, Hashable {
   var pid: Int32
   /// When the process started, seconds since 1970, so a reused pid is not taken for it.
   var started: Int
@@ -109,9 +118,16 @@ struct Ticket: Codable {
   var yieldTo: String?
   /// When it must have released; after that the queue takes it back as `preempted`.
   var yieldBy: Double?
+  /// How many times the work this request carries made way for an `urgent` request; nil for none.
+  var yields: Int?
 
   var isRunning: Bool { grantedAt != nil }
-  var isPreemptible: Bool { keep != true && priority >= defaultPriority }
+  /// Asked to make way only while it is `normal` or `low`, was not queued with `--no-preempt`,
+  /// and made way fewer than `APE_QUEUE_PREEMPT_LIMIT` times, so no stream of `urgent` requests
+  /// keeps one piece of work from ever finishing.
+  var isPreemptible: Bool {
+    keep != true && priority >= defaultPriority && (yields ?? 0) < preemptLimit
+  }
 
   enum CodingKeys: String, CodingKey {
     case id, sequence, resources, priority, label, session, client, cwd, ttl, processes, parent
@@ -121,6 +137,7 @@ struct Ticket: Codable {
     case keep = "no_preempt"
     case yieldTo = "yield_to"
     case yieldBy = "yield_by"
+    case yields
   }
 }
 
@@ -132,6 +149,13 @@ struct Event: Codable {
   var client: String
   var label: String
   var resources: [String]
+  /// The place in line and queue time of a request that made way, so the same work queued
+  /// again keeps them; nil for other events and in states written before 2.6.
+  var sequence: Int?
+  var enqueuedAt: Double?
+  var yields: Int?
+  /// Why it was dropped, for `deadlock`; or the request that took its place back, once one did.
+  var detail: String?
 }
 
 struct QueueState: Codable {
@@ -140,6 +164,20 @@ struct QueueState: Codable {
   var capacities = [String: Int]()
   var tickets = [Ticket]()
   var recent = [Event]()
+  /// The last CPU reading of each process outside the queue, keyed by `pid:start`, so a pass can
+  /// tell a build that works from one that sits idle. Nil in states written before 2.6.
+  var outsideActivity: [String: OutsideActivity]?
+}
+
+/// What the queue saw of a process outside it at the start of the current measuring window: the
+/// CPU time its process tree had used, how many processes that tree held, when the window began,
+/// and when the tree last worked.
+struct OutsideActivity: Codable {
+  var cpu: Double
+  var members: Int
+  var activeAt: Double
+  /// When the window began; nil in records written before windows were measured.
+  var since: Double?
 }
 
 struct Failure: Error {
@@ -167,6 +205,10 @@ let pollInterval = max(0.05, number("APE_QUEUE_POLL_MS", default: 1000) / 1000)
 let lockPatience = number("APE_QUEUE_LOCK_SECONDS", default: 15)
 /// How long a running request asked to make way for an `urgent` one has to release.
 let preemptGrace = number("APE_QUEUE_PREEMPT_SECONDS", default: 120)
+/// How many times one piece of work makes way before no `urgent` request asks it again.
+let preemptLimit = Int(number("APE_QUEUE_PREEMPT_LIMIT", default: 2))
+/// How long a request that made way keeps its place for the same work queued again.
+let placeKept: Double = 3600
 /// The exit status that tells a holder to release at a safe point and acquire again.
 let yieldStatus: Int32 = 76
 
@@ -284,6 +326,15 @@ let watchedNames = Set(
 /// A watched process running longer than this is shown but no longer counted: it is more
 /// likely stuck than building.
 let outsideLimit = number("APE_QUEUE_OUTSIDE_MAX_SECONDS", default: 7200)
+/// A watched process whose process tree used under 5% of a core for this long keeps its Simulator but gives
+/// up its `heavy` slot: an Appium WebDriverAgent runner, for one, waits between commands and is
+/// left behind when its driver dies.
+let outsideIdle = number("APE_QUEUE_OUTSIDE_IDLE_SECONDS", default: 300)
+/// The window over which a process tree's CPU use is measured, and the share of one core it must
+/// use over that window to count as working. Passes come many times a second when several
+/// sessions wait, so one pass to the next says nothing.
+let outsideWindow: Double = 60
+let outsideBusyShare = 0.05
 
 struct ProcessEntry {
   var pid: Int32
@@ -298,10 +349,20 @@ struct OutsideProcess {
   var started: Int
   var name: String
   var arguments: [String]
-  /// The Simulator keys its `-destination id=` names.
+  /// The Simulator keys its `-destination id=` names when it runs tests.
   var simulators: [String]
   /// Whether it takes slots: false once it runs longer than `APE_QUEUE_OUTSIDE_MAX_SECONDS`.
   var counted: Bool
+  /// Whether its process tree used under 5% of a core for `APE_QUEUE_OUTSIDE_IDLE_SECONDS`.
+  var idle = false
+  /// Whether the process that started it is gone (its parent is launchd).
+  var orphaned = false
+
+  /// The keys it takes: `heavy` while it works, and the Simulator it runs tests on.
+  var keys: [String] {
+    guard counted else { return [] }
+    return idle ? simulators : ["heavy"] + simulators
+  }
 }
 
 func cString<T>(_ tuple: T) -> String {
@@ -330,6 +391,17 @@ func processTable() -> [ProcessEntry] {
         name: name.isEmpty ? cString(info.pbi_comm) : name))
   }
   return entries
+}
+
+/// CPU seconds a process has used, user and system; nil when it cannot be read.
+func cpuSeconds(of pid: Int32) -> Double? {
+  var info = proc_taskinfo()
+  let size = Int32(MemoryLayout<proc_taskinfo>.size)
+  guard proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, size) == size else { return nil }
+  var base = mach_timebase_info_data_t()
+  mach_timebase_info(&base)
+  let ticks = Double(info.pti_total_user) + Double(info.pti_total_system)
+  return ticks * Double(base.numer) / Double(max(1, base.denom)) / 1e9
 }
 
 /// A process's arguments, its name first; empty when they cannot be read.
@@ -378,12 +450,28 @@ func destinations(in arguments: [String]) -> (ids: [String], byName: Bool) {
   return (ids.sorted(), byName)
 }
 
-/// The watched processes that no request's process started, oldest first.
-func outsideProcesses(_ state: QueueState, now: Double) -> [OutsideProcess] {
-  guard !watchedNames.isEmpty else { return [] }
+/// Whether a command line runs tests on the device its destination names: an xcodebuild `test`
+/// or `test-without-building` action. `build`, `build-for-testing` and `archive` name a
+/// destination without using the device, so a build names only `heavy`.
+func runsTests(_ arguments: [String]) -> Bool {
+  let words = arguments.joined(separator: " ").split { " \t\n'\";&|()".contains($0) }
+  return words.contains("test") || words.contains("test-without-building")
+}
+
+/// The watched processes that no request's process started, oldest first. Each pass records
+/// their process trees' CPU time in `state.outsideActivity`, so one idle long enough is marked.
+func outsideProcesses(_ state: inout QueueState, now: Double) -> [OutsideProcess] {
+  guard !watchedNames.isEmpty else {
+    state.outsideActivity = nil
+    return []
+  }
   let table = processTable()
   var parents = [Int32: Int32]()
-  for entry in table { parents[entry.pid] = entry.parent }
+  var children = [Int32: [Int32]]()
+  for entry in table {
+    parents[entry.pid] = entry.parent
+    children[entry.parent, default: []].append(entry.pid)
+  }
   let owners = Set(state.tickets.flatMap { $0.processes.map(\.pid) })
   func startedByRequest(_ pid: Int32) -> Bool {
     var next = pid
@@ -394,15 +482,50 @@ func outsideProcesses(_ state: QueueState, now: Double) -> [OutsideProcess] {
     }
     return false
   }
-  return table.filter { watchedNames.contains($0.name.lowercased()) && !startedByRequest($0.pid) }
-    .sorted { ($0.started, $0.pid) < ($1.started, $1.pid) }
-    .map { entry in
-      let given = arguments(of: entry.pid)
-      return OutsideProcess(
-        pid: entry.pid, started: entry.started, name: entry.name, arguments: given,
-        simulators: destinations(in: given).ids.map { "simulator:" + $0 },
-        counted: now - Double(entry.started) < outsideLimit)
+  func tree(_ pid: Int32) -> [Int32] {
+    var found = [pid]
+    var index = 0
+    while index < found.count, found.count < 4096 {
+      found += children[found[index], default: []]
+      index += 1
     }
+    return found
+  }
+  var activity = [String: OutsideActivity]()
+  let known = state.outsideActivity ?? [:]
+  let outside = table.filter {
+    watchedNames.contains($0.name.lowercased()) && !startedByRequest($0.pid)
+  }
+  .sorted { ($0.started, $0.pid) < ($1.started, $1.pid) }
+  .map { entry -> OutsideProcess in
+    let given = arguments(of: entry.pid)
+    let members = tree(entry.pid)
+    let cpu = members.compactMap(cpuSeconds(of:)).reduce(0, +)
+    let key = "\(entry.pid):\(entry.started)"
+    // A process first seen counts as working until it has sat idle long enough. A tree that
+    // started or ended a process is working; otherwise each window that ends compares the CPU it
+    // used with the window's length.
+    var seen = OutsideActivity(cpu: cpu, members: members.count, activeAt: now, since: now)
+    if let last = known[key], let since = last.since {
+      if last.members != members.count {
+        seen.activeAt = now
+      } else if now - since < outsideWindow {
+        seen = last
+      } else if (cpu - last.cpu) / (now - since) < outsideBusyShare {
+        seen.activeAt = last.activeAt
+      }
+    } else if let last = known[key] {
+      seen.activeAt = last.activeAt
+    }
+    activity[key] = seen
+    return OutsideProcess(
+      pid: entry.pid, started: entry.started, name: entry.name, arguments: given,
+      simulators: runsTests(given) ? destinations(in: given).ids.map { "simulator:" + $0 } : [],
+      counted: now - Double(entry.started) < outsideLimit,
+      idle: now - seen.activeAt > outsideIdle, orphaned: entry.parent == 1)
+  }
+  state.outsideActivity = activity.isEmpty ? nil : activity
+  return outside
 }
 
 /// Why the Mac should start no more `normal` work: critical memory pressure (warning too with
@@ -464,18 +587,26 @@ func heldBack(
 func outsideNote(for needed: [String]) -> String? {
   let wanted = Set(needed)
   let relevant = look.outside.filter { process in
-    process.counted && (wanted.contains("heavy") || !wanted.isDisjoint(with: process.simulators))
+    !wanted.isDisjoint(with: process.keys)
   }
   guard !relevant.isEmpty else { return nil }
   return "\(relevant.count) outside the queue ("
     + relevant.map { "\($0.name) pid \($0.pid)" }.joined(separator: ", ") + ")"
 }
 
-func record(_ kind: String, _ ticket: Ticket, in state: inout QueueState, now: Double) {
+func record(
+  _ given: String, _ ticket: Ticket, in state: inout QueueState, now: Double,
+  detail: String? = nil
+) {
+  // A request released while it was asked to make way made way.
+  let kind = given == "released" && ticket.yieldTo != nil ? "yielded" : given
+  let madeWay = kind == "preempted" || kind == "yielded"
   state.recent.append(
     Event(
       at: now, kind: kind, id: ticket.id, session: ticket.session, client: ticket.client,
-      label: ticket.label, resources: ticket.resources))
+      label: ticket.label, resources: ticket.resources,
+      sequence: madeWay ? ticket.sequence : nil, enqueuedAt: madeWay ? ticket.enqueuedAt : nil,
+      yields: madeWay ? (ticket.yields ?? 0) + 1 : nil, detail: detail))
   if state.recent.count > maximumRecent {
     state.recent.removeFirst(state.recent.count - maximumRecent)
   }
@@ -576,8 +707,22 @@ func grant(_ state: inout QueueState, now: Double) {
 /// the slots it will take, so a later `urgent` request asks for its own. An ask that no `urgent`
 /// request needs any more lapses; one that stays keeps its deadline.
 func preempt(_ state: inout QueueState, now: Double) {
-  var inUse = slotsInUse(state)
+  let snapshot = state
   var chosen = [String: String]()
+  // The slots taken once the requests already asked have gone and the `urgent` requests already
+  // served have come in, recounted from the state rather than adjusted by hand, so outside builds
+  // a removed holder was offsetting count again.
+  var claimed = [String: Int]()
+  func usage(alsoWithout picks: [String]) -> [String: Int] {
+    var counted = slotsInUse(snapshot, without: Set(chosen.keys).union(picks))
+    for (key, slots) in claimed { counted[key, default: 0] += slots }
+    return counted
+  }
+  // A running request a nested `--no-preempt` step runs in: taking it back would take the step.
+  let shielded = Set(
+    snapshot.tickets.filter { $0.isRunning && $0.keep == true }.flatMap {
+      enclosing($0, in: snapshot).map(\.id)
+    })
   // Keys an earlier `urgent` request waits for and cannot get by asking: it keeps its place on
   // them, as in `grant`, so a later `urgent` request asking for one would free a slot for nobody.
   var blocked = Set<String>()
@@ -587,14 +732,14 @@ func preempt(_ state: inout QueueState, now: Double) {
       blocked.formUnion(needed)
       continue
     }
-    var trial = inUse
+    var trial = usage(alsoWithout: [])
     var picks = [String]()
     var possible = true
     for resource in needed {
       while trial[resource, default: 0] >= capacity(of: resource, in: state) {
         let candidates = state.tickets.filter {
-          $0.isRunning && $0.isPreemptible && $0.session != urgent.session
-            && chosen[$0.id] == nil && !picks.contains($0.id)
+          $0.isRunning && $0.isPreemptible && !shielded.contains($0.id)
+            && $0.session != urgent.session && chosen[$0.id] == nil && !picks.contains($0.id)
             && stillNeeded(by: $0, in: state).contains(resource)
         }.sorted {
           ($0.yieldTo == nil ? 1 : 0, -$0.priority, -($0.grantedAt ?? 0))
@@ -605,7 +750,7 @@ func preempt(_ state: inout QueueState, now: Double) {
           break
         }
         picks.append(victim.id)
-        for held in stillNeeded(by: victim, in: state) { trial[held, default: 0] -= 1 }
+        trial = usage(alsoWithout: picks)
       }
       if !possible { break }
     }
@@ -616,17 +761,14 @@ func preempt(_ state: inout QueueState, now: Double) {
     // Picked key by key, an early pick can turn out unneeded once a later one frees the same
     // key; give back each pick, latest first, whose slots the request can do without.
     for pick in picks.reversed() {
-      guard let victim = state.tickets.first(where: { $0.id == pick }) else { continue }
-      var without = trial
-      for held in stillNeeded(by: victim, in: state) { without[held, default: 0] += 1 }
+      let without = usage(alsoWithout: picks.filter { $0 != pick })
       if needed.allSatisfy({ without[$0, default: 0] < capacity(of: $0, in: state) }) {
         trial = without
         picks.removeAll { $0 == pick }
       }
     }
     for pick in picks { chosen[pick] = urgent.id }
-    for resource in needed { trial[resource, default: 0] += 1 }
-    inUse = trial
+    for resource in needed { claimed[resource, default: 0] += 1 }
   }
   for index in state.tickets.indices where state.tickets[index].isRunning {
     if let urgent = chosen[state.tickets[index].id] {
@@ -642,10 +784,91 @@ func preempt(_ state: inout QueueState, now: Double) {
   }
 }
 
-/// Grants what is free, then asks for what an `urgent` request still waits for.
+/// Grants what is free, ends a request that closes a wait cycle, then asks for what an `urgent`
+/// request still waits for.
 func settle(_ state: inout QueueState, now: Double) {
   grant(&state, now: now)
+  if breakDeadlocks(&state, now: now) { grant(&state, now: now) }
   preempt(&state, now: now)
+}
+
+/// Who waits for whom, counting only what the queue can see for certain. A waiting request waits
+/// for each running one that holds a full key it needs. A running `run` request waits for a
+/// waiting request its own command started (the same session's is nested in it instead, so this
+/// is one from another session). An `acquire` holder is left out: the parallel workers of a lead
+/// share its session, so the queue cannot tell whether its owner is the one blocked; its lease
+/// and the waiter's `--wait` end such a cycle.
+func waitsFor(in state: QueueState) -> [String: [String]] {
+  let inUse = slotsInUse(state)
+  var edges = [String: [String]]()
+  let running = state.tickets.filter(\.isRunning)
+  for ticket in state.tickets where !ticket.isRunning {
+    let full = stillNeeded(by: ticket, in: state).filter {
+      inUse[$0, default: 0] >= capacity(of: $0, in: state)
+    }
+    edges[ticket.id] = running.filter {
+      !Set(stillNeeded(by: $0, in: state)).isDisjoint(with: full)
+    }.map(\.id)
+    guard let first = ticket.processes.first else { continue }
+    let above = Set(ancestors(of: first.pid))
+    for holder in running where holder.processes.contains(where: above.contains) {
+      edges[holder.id, default: []].append(ticket.id)
+    }
+  }
+  return edges
+}
+
+/// The live ancestors of a process, nearest first, stopping below launchd.
+func ancestors(of pid: Int32) -> [ProcessIdentity] {
+  var found = [ProcessIdentity]()
+  var next = pid
+  for _ in 0..<64 {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(next, PROC_PIDTBSDINFO, 0, &info, size) == size else { break }
+    next = Int32(bitPattern: info.pbi_ppid)
+    guard next > 1, let ancestor = identity(of: next) else { break }
+    found.append(ancestor)
+  }
+  return found
+}
+
+/// Ends the youngest waiting request of each wait cycle, as wait-die does, so it fails at once
+/// with the cycle named instead of every request in it waiting out its timeout. True when it
+/// ended one.
+func breakDeadlocks(_ state: inout QueueState, now: Double) -> Bool {
+  var ended = false
+  for _ in 0..<8 {
+    let edges = waitsFor(in: state)
+    var cycle: [String]?
+    var done = Set<String>()
+    func visit(_ node: String, _ path: [String]) {
+      guard cycle == nil, !done.contains(node) else { return }
+      if let start = path.firstIndex(of: node) {
+        cycle = Array(path[start...])
+        return
+      }
+      for next in edges[node, default: []] { visit(next, path + [node]) }
+      done.insert(node)
+    }
+    for node in edges.keys.sorted() where cycle == nil { visit(node, []) }
+    guard let cycle else { return ended }
+    let members = cycle.compactMap { id in state.tickets.first { $0.id == id } }
+    guard let victim = members.filter({ !$0.isRunning }).max(by: { $0.sequence < $1.sequence }),
+      let index = state.tickets.firstIndex(where: { $0.id == victim.id })
+    else { return ended }
+    let path = members.map {
+      "\($0.id) (\(whoShort($0)), \($0.isRunning ? "holds" : "waits for") "
+        + "\(stillNeeded(by: $0, in: state).joined(separator: "+")))"
+    }
+    let detail =
+      "ended because it closed a wait cycle: " + path.joined(separator: " -> ")
+      + ". Ask for every key in one request, nest the step with --in <ticket>, or release what "
+      + "this session holds before it waits"
+    record("deadlock", state.tickets.remove(at: index), in: &state, now: now, detail: detail)
+    ended = true
+  }
+  return ended
 }
 
 /// The running request that holds a key, named by the request a nested step runs in rather than
@@ -679,19 +902,21 @@ func stillNeeded(by ticket: Ticket, in state: QueueState) -> [String] {
 /// The slots each key has in use: every running request counts the keys it needs, so a nested
 /// request takes no second slot for a key its parent holds. Counted outside processes take a
 /// `heavy` slot each, less one for each running `heavy` request without a process, which may be
-/// running one of them, and the Simulator they name when no request holds it.
-func slotsInUse(_ state: QueueState) -> [String: Int] {
+/// running one of them, and the Simulator they name when no request holds it. `removed` leaves
+/// out the requests preemption would take back, so taking an `acquire` holder back also gives up
+/// the outside build its offset was cancelling.
+func slotsInUse(_ state: QueueState, without removed: Set<String> = []) -> [String: Int] {
   var inUse = [String: Int]()
   var untracked = 0
-  for ticket in state.tickets where ticket.isRunning {
+  for ticket in state.tickets where ticket.isRunning && !removed.contains(ticket.id) {
     let needed = stillNeeded(by: ticket, in: state)
     for resource in needed { inUse[resource, default: 0] += 1 }
     if ticket.processes.isEmpty && needed.contains("heavy") { untracked += 1 }
   }
   let held = Set(inUse.keys)
-  let counted = look.outside.filter(\.counted)
-  if counted.count > untracked { inUse["heavy", default: 0] += counted.count - untracked }
-  for process in counted {
+  let working = look.outside.filter { $0.keys.contains("heavy") }.count
+  if working > untracked { inUse["heavy", default: 0] += working - untracked }
+  for process in look.outside where process.counted {
     for key in process.simulators where !held.contains(key) {
       inUse[key, default: 0] += 1
       inUse["simulators", default: 0] += 1
@@ -774,7 +999,7 @@ func withState<Result>(_ body: (inout QueueState, Double) throws -> Result) thro
     }
   }
   let now = Date().timeIntervalSince1970
-  look = HostLook(outside: outsideProcesses(state, now: now), strain: hostStrain())
+  look = HostLook(outside: outsideProcesses(&state, now: now), strain: hostStrain())
   prune(&state, now: now)
   // Settled before `body` too, so it sees who runs now that the dropped requests are gone.
   settle(&state, now: now)
@@ -883,6 +1108,14 @@ func newTicket(
   guard state.tickets.count < maximumTickets else {
     throw Failure(code: 75, message: "the queue already holds \(maximumTickets) requests")
   }
+  var options = options
+  // A request made by a process a running request of this session started, such as a `run`
+  // inside a `run` command's script, is nested in it: on its own it would wait for the slot of
+  // the request that waits for it to end.
+  if options.parent == nil, let holder = enclosingByProcess(options.session, in: state) {
+    options.parent = holder.id
+    say("nested in \(holder.id): its process started this one")
+  }
   if let parent = options.parent {
     guard let holder = state.tickets.first(where: { $0.id == parent }), holder.isRunning else {
       throw Failure(
@@ -898,15 +1131,41 @@ func newTicket(
   }
   state.sequence += 1
   var generator = SystemRandomNumberGenerator()
-  let ticket = Ticket(
+  var ticket = Ticket(
     id: "q-" + String(format: "%08x", UInt32.random(in: .min ... .max, using: &generator)),
     sequence: state.sequence, resources: options.resources, priority: options.priority,
     label: options.label, session: options.session, client: options.client,
     cwd: FileManager.default.currentDirectoryPath, enqueuedAt: now, grantedAt: nil,
     heartbeatAt: now, ttl: options.ttl, processes: processes, parent: options.parent,
     keep: options.keep ? true : nil)
+  // The same work queued again after it made way keeps its place and queue time, instead of
+  // starting at the back each time an `urgent` request asks.
+  let wanted = Set(options.resources)
+  if let index = state.recent.lastIndex(where: {
+    ($0.kind == "preempted" || $0.kind == "yielded") && $0.detail == nil
+      && $0.session == options.session && $0.label == options.label
+      && Set($0.resources) == wanted && now - $0.at < placeKept
+  }), let sequence = state.recent[index].sequence {
+    ticket.sequence = sequence
+    ticket.enqueuedAt = state.recent[index].enqueuedAt ?? now
+    ticket.yields = state.recent[index].yields
+    state.recent[index].detail = "queued again as \(ticket.id)"
+    say("keeps the place of \(state.recent[index].id), which made way for an urgent request")
+  }
   state.tickets.append(ticket)
   return ticket
+}
+
+/// The innermost running request of this session whose process is an ancestor of this one.
+func enclosingByProcess(_ session: String, in state: QueueState) -> Ticket? {
+  for ancestor in ancestors(of: getpid()) {
+    if let holder = state.tickets.first(where: {
+      $0.isRunning && $0.session == session && $0.processes.contains(ancestor)
+    }) {
+      return holder
+    }
+  }
+  return nil
 }
 
 func ticketID(_ options: Options) throws -> String {
@@ -917,6 +1176,10 @@ func ticketID(_ options: Options) throws -> String {
 }
 
 func missing(_ id: String, in state: QueueState? = nil) -> Failure {
+  if let event = state?.recent.last(where: { $0.id == id }), event.kind == "deadlock" {
+    return Failure(
+      code: 75, message: "no ticket \(id): " + (event.detail ?? "it closed a wait cycle"))
+  }
   if let event = state?.recent.last(where: { $0.id == id }), event.kind == "preempted" {
     return Failure(
       code: 69,
@@ -963,10 +1226,9 @@ func object(_ ticket: Ticket, in state: QueueState, now: Double) -> [String: Any
     object["held_back"] =
       heldBack(ticket, needed: needed, inUse: slotsInUse(state), in: state, now: now)
       ?? NSNull()
-    object["outside"] = look.outside.filter { process in
-      process.counted
-        && (needed.contains("heavy") || !Set(needed).isDisjoint(with: process.simulators))
-    }.map { Int($0.pid) }
+    object["outside"] = look.outside.filter { !Set(needed).isDisjoint(with: $0.keys) }.map {
+      Int($0.pid)
+    }
   }
   if ticket.processes.isEmpty {
     object["lease_seconds_left"] = Int(ticket.heartbeatAt + ticket.ttl - now)
@@ -1058,7 +1320,8 @@ func status(_ options: Options) throws {
       "outside": look.outside.map {
         [
           "pid": Int($0.pid), "name": $0.name, "running_seconds": Int(now) - $0.started,
-          "counted": $0.counted, "simulators": $0.simulators,
+          "counted": $0.counted, "idle": $0.idle, "orphaned": $0.orphaned, "keys": $0.keys,
+          "simulators": $0.simulators,
           "command": oneLine($0.arguments.joined(separator: " "), limit: 400),
         ] as [String: Any]
       },
@@ -1077,7 +1340,7 @@ func status(_ options: Options) throws {
     return
   }
   if options.brief {
-    let counted = look.outside.filter(\.counted)
+    let counted = look.outside.filter { !$0.keys.isEmpty }
     guard !shown.isEmpty || !counted.isEmpty else { return }
     func short(_ ticket: Ticket) -> String {
       "\(ticket.id) \(ticket.resources.joined(separator: "+")) \(whoShort(ticket))"
@@ -1094,7 +1357,10 @@ func status(_ options: Options) throws {
     if !counted.isEmpty {
       parts.append(
         "\(counted.count) outside the queue ("
-          + counted.map { "\($0.name) pid \($0.pid) \(span(now - Double($0.started)))" }
+          + counted.map {
+            "\($0.name) pid \($0.pid) \(span(now - Double($0.started)))"
+              + ($0.idle ? " idle" : "")
+          }
           .joined(separator: "; ") + ")")
     }
     emit(parts.joined(separator: ", "))
@@ -1114,13 +1380,19 @@ func status(_ options: Options) throws {
   if !look.outside.isEmpty {
     emit("OUTSIDE THE QUEUE (no request started these)")
     for process in look.outside {
-      let keys = (["heavy"] + process.simulators).joined(separator: ", ")
+      var verdict: String
+      if !process.counted {
+        verdict = "not counted: running over \(span(outsideLimit)), may be stuck"
+      } else if process.keys.isEmpty {
+        verdict = "idle over \(span(outsideIdle)), not counted"
+      } else {
+        verdict = "counted on \(process.keys.joined(separator: ", "))"
+        if process.idle { verdict += " (idle over \(span(outsideIdle)): no heavy slot)" }
+      }
+      if process.orphaned { verdict += ", orphaned: what started it is gone" }
       emit(
         "  \(process.name) pid \(process.pid)  running \(span(now - Double(process.started)))  "
-          + (process.counted
-            ? "counted on \(keys)"
-            : "not counted: running over \(span(outsideLimit)), may be stuck")
-          + "  " + oneLine(process.arguments.joined(separator: " "), limit: 120))
+          + verdict + "  " + oneLine(process.arguments.joined(separator: " "), limit: 120))
     }
   }
   if let strain = look.strain {
@@ -1424,19 +1696,19 @@ func drop(_ id: String, as kind: String) {
 
 /// Queues the command, waits for its turn, runs it and releases the request when it ends.
 func run(_ given: Options) throws -> Int32 {
-  var options = given
+  let options = given
   guard !options.command.isEmpty else {
     throw Failure(code: 64, message: "run needs `-- <command>`")
   }
-  // An xcodebuild command names its Simulator in `-destination`; take that device too, so a
+  // An xcodebuild test run names its Simulator in `-destination`; take that device too, so a
   // session that forgot its key still cannot share the device with another.
-  if options.autoSimulator, options.command.joined(separator: " ").contains("xcodebuild") {
+  var deviceKeys = [String]()
+  if options.autoSimulator, options.command.joined(separator: " ").contains("xcodebuild"),
+    runsTests(options.command)
+  {
     let named = destinations(in: options.command)
-    let keys = named.ids.map { "simulator:" + $0 }.filter { !options.resources.contains($0) }
-    if !keys.isEmpty {
-      options.resources = Array(Set(options.resources + keys + ["simulators"])).sorted()
-      say("also takes \(keys.joined(separator: ", ")) and simulators, read from -destination")
-    } else if named.ids.isEmpty, named.byName,
+    deviceKeys = named.ids.map { "simulator:" + $0 }.filter { !options.resources.contains($0) }
+    if named.ids.isEmpty, named.byName,
       !options.resources.contains(where: { $0.hasPrefix("simulator:") })
     {
       say(
@@ -1452,7 +1724,17 @@ func run(_ given: Options) throws -> Int32 {
   }
   let limit = options.wait ?? 1800
   let first = try withState { state, now -> (Ticket, String, [String]) in
-    let created = try newTicket(options, processes: [own], in: &state, now: now)
+    var request = options
+    // A device this session already holds stays with it: claiming it again would wait for the
+    // session's own ticket. `--in` covers what the ticket it names holds.
+    let held = Set(
+      state.tickets.filter { $0.isRunning && $0.session == request.session }.flatMap(\.resources))
+    let taken = deviceKeys.filter { !held.contains($0) }
+    if !taken.isEmpty {
+      request.resources = Array(Set(request.resources + taken + ["simulators"])).sorted()
+      say("also takes \(taken.joined(separator: ", ")) and simulators, read from -destination")
+    }
+    let created = try newTicket(request, processes: [own], in: &state, now: now)
     grant(&state, now: now)
     let current = state.tickets.first { $0.id == created.id } ?? created
     return (
@@ -1492,6 +1774,9 @@ func run(_ given: Options) throws -> Int32 {
       if standingNow == "preempted" {
         say("\(id) was dropped with the request it is nested in, preempted for an urgent request")
         return 75
+      }
+      if standingNow == "deadlock" {
+        throw try withState { state, _ in missing(id, in: state) }
       }
       throw missing(id)
     }

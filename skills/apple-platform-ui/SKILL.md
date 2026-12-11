@@ -396,7 +396,9 @@ The single most common indie-dev complaint after shipping: "the keyboard covers 
 
 **Quick rule:** SwiftUI auto-insets the safe area for the keyboard, so `ScrollView` / `Form` / `List` / `VStack`-in-`ScrollView` mostly handle themselves. You only need to intervene when you have a fixed-position button, a `ZStack`, non-scrolling layout, explicit focus control needs (Next / Done flow), or scroll-to-dismiss.
 
-For the **7 keyboard patterns** (focus management with `@FocusState`, field metadata, Done toolbar, scroll-to-dismiss, tap-outside, opt-out, pin-button-above-keyboard), the UIKit `keyboardLayoutGuide` fallback, platform divergence, and self-review checklist — `Read` [`./keyboard.md`](./keyboard.md).
+For a SwiftUI form in a vertical `ScrollView`, keep the focused field in view with the owner's [SwiftUIKeyboardManager](https://github.com/ShawnBaek/swiftui-keyboard-manager) (`.keyboardManager(dismiss: .onDrag)` on the `ScrollView`), not a hand-written keyboard observer or padding.
+
+For SwiftUIKeyboardManager's container contract, the **7 keyboard patterns** (focus management with `@FocusState`, field metadata, Done toolbar, scroll-to-dismiss, tap-outside, opt-out, pin-button-above-keyboard), the UIKit `keyboardLayoutGuide` fallback, platform divergence, and self-review checklist — `Read` [`./keyboard.md`](./keyboard.md).
 
 ### App launch screen
 
