@@ -10,6 +10,44 @@ When you *do* need to do something:
 - You want explicit focus control (Next / Done flow).
 - You want to dismiss the keyboard on scroll, on tap, or on a button.
 
+## Keep the focused field in view: use SwiftUIKeyboardManager
+
+For a SwiftUI form that scrolls (fields in a vertical `ScrollView` with an eager `VStack`), keep the focused input in view with the owner's package [SwiftUIKeyboardManager](https://github.com/ShawnBaek/swiftui-keyboard-manager), not a hand-written keyboard observer, keyboard-height padding or `.scrollDismissesKeyboard`. It is what TravelCrumbs uses on its add, edit and settings screens.
+
+1. If the project already depends on it (`swiftui-keyboard-manager` in `Package.resolved`), use it. Otherwise add `https://github.com/ShawnBaek/swiftui-keyboard-manager` from `1.0.0` and link the `SwiftUIKeyboardManager` product to the target that owns the view, following [swift-package-manager](../swift-package-manager/SKILL.md).
+2. Apply `.keyboardManager(dismiss:)` directly to the `ScrollView`, before any modifier that erases its type:
+
+```swift
+import SwiftUI
+import SwiftUIKeyboardManager
+
+struct CrumbEditView: View {
+    @State private var title = ""
+    @State private var notes = ""
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                TextField("Title", text: $title)
+                TextEditor(text: $notes)
+                    .frame(height: 180)
+            }
+            .padding()
+        }
+        .keyboardManager(dismiss: .onDrag)   // .never or .interactive also work
+    }
+}
+```
+
+3. Follow its container contract:
+   - Use it on a vertical `ScrollView` with an eager `VStack`. It does not manage `List`, `Form`, `LazyVStack`, `ScrollViewReader` or `scrollPosition`. On those, use the native patterns below.
+   - Keep navigation destinations, sheets and app toolbars outside the managed `ScrollView`. Inject app-specific environment objects or values on the content inside it, because they do not cross its UIKit hosting boundary on their own.
+   - Add no second keyboard-avoidance system on the same screen: no keyboard-height padding, no `.scrollDismissesKeyboard`, no observer that changes insets.
+   - Keep `@FocusState` for Next / Done control. The package does not add a Done or Next accessory.
+   - A `TextEditor` taller than the viewport keeps its top visible. The package does not follow the caret inside it.
+
+The patterns below remain the defaults for a `Form`, a `List`, a non-scrolling layout and a pinned action button.
+
 ## The 7 keyboard patterns you actually need
 
 ### 1. Manage focus with `@FocusState`
@@ -69,6 +107,8 @@ For forms that don't have a natural submit:
 `focus = nil` (where `focus` is your `@FocusState`) is the canonical way to dismiss the keyboard in SwiftUI. **Don't** call `UIApplication.shared.sendAction(#selector(...), to: nil, from: nil, for: nil)` — that's the old UIKit hack.
 
 ### 4. Dismiss on scroll for long content
+
+On a `ScrollView` managed by SwiftUIKeyboardManager, use its `dismiss:` option instead. For a `Form`, a `List` or an unmanaged scroll view:
 
 ```swift
 ScrollView {
@@ -156,5 +196,6 @@ For a UIKit screen wrapped in SwiftUI via `UIViewControllerRepresentable`, **the
 - [ ] If there's no natural submit, the keyboard has a `Done` button in the toolbar.
 - [ ] On a screen with a primary action button, the button stays visible above the keyboard (`safeAreaInset(edge: .bottom)` on the `Form` / `List` / `ScrollView` itself, or scrolls into view). No `Form` or `List` is nested inside a `ScrollView`.
 - [ ] UIKit: the scroll view's `bottomAnchor` (or `frameLayoutGuide`), not its `contentLayoutGuide`, is pinned to `view.keyboardLayoutGuide.topAnchor`.
-- [ ] On a long form: `.scrollDismissesKeyboard(.interactively)` is set.
+- [ ] A form in a vertical `ScrollView` uses `.keyboardManager(dismiss:)` from SwiftUIKeyboardManager, with no second keyboard-avoidance system on that screen.
+- [ ] On a long `Form` or `List`: `.scrollDismissesKeyboard(.interactively)` is set.
 - [ ] You verified by running on a small device (iPhone SE / iPhone mini) — those expose keyboard cover bugs that 6.9" devices hide.

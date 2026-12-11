@@ -27,6 +27,11 @@ inputs, recorded steps, hierarchy or accessibility checkpoints, and an
 independently observable final state. Record the missing automated regression
 and residual risk; screenshots/videos remain supporting visual evidence.
 
+To choose which existing UI tests a change runs, use a smoke test plan plus the
+test classes a checked-in path map links to the changed paths, as
+[choosing which UI tests a change runs](ui-test-architecture.md#choose-which-ui-tests-a-change-runs)
+describes, where the repository's gate adopts it.
+
 ## Platform evidence
 
 Use the platform affected by the changed experience: iPhone for iOS, an iPad destination for iPadOS layout/multitasking behavior, a watch destination for watchOS interaction, and a macOS destination for window/menu/keyboard behavior. Name the exact destination and OS/runtime actually used; do not claim coverage for another platform from a nearby simulator run.

@@ -221,6 +221,15 @@ order of preference:
    rules, never grant `all` on a shared device, and reset the grant when the
    run ends; `reset` returns the service to prompting, not to its earlier
    state. As `simctl` warns, a grant can hide a missing usage description.
+   A grant can also fail to stop the prompt. On the iOS 27.2 Simulator, the
+   location prompt still appears after `simctl privacy grant location` and a
+   plain launch, as a project checked by hand. Do not assume a grant worked:
+   after launch, wait briefly for that one Springboard alert and, when it
+   appears, tap the button that matches the scenario's answer ("Allow While
+   Using App" for granted, "Don’t Allow" for denied), then continue. Answer only
+   that known prompt by its expected text, never every alert: any other alert
+   still fails the test. Prefer the seam (option 1), which this does not
+   affect.
 3. **Test the prompt itself** only when the live request path (when the app
    asks, the usage string, allow or deny handling) is the contract at risk,
    at most once per permission. Its scenario keeps the live permission
@@ -371,6 +380,38 @@ authentication prompt.
   test that passes on retry is flaky and gets an owner. Never add retries to
   the pull request gate to make it pass.
 
+### Smoke-test the TestFlight build on a physical device
+
+A Simulator run tests a Debug build with scenarios. Before a release, a few
+read-only checks on the build testers actually install catch what it cannot:
+Release configuration, signing, entitlements and real device behavior.
+
+- **Keep it small and separate.** A few launch and navigation checks in their
+  own test plan or classes, run by hand or by the release process, never in
+  the pull request gate, and excluded from Simulator runs.
+- **Prepare the device.** It is paired (`xcrun devicectl list devices`),
+  unlocked with its screen kept on for the run, has Developer Mode on, and on
+  iOS 17 or later has **Settings > Developer > Enable UI Automation** on. A
+  locked device fails when the run enables automation.
+- **The person installs the build.** Installing or updating from TestFlight,
+  and replacing an installed app, which can delete its data, stay with the
+  person unless they asked for that step. Signing the test runner for the
+  device can register it and create a profile on the team; ask before the
+  first run does that.
+- **Test the build that is installed.** Launch it with
+  `XCUIApplication(bundleIdentifier:)`. An Xcode test run that installs its
+  target application replaces the TestFlight build, so confirm before and after
+  the run that the installed version and build number are the ones TestFlight
+  offered:
+  `xcrun devicectl device info apps --device <id> --bundle-id <bundle-id> --json-output <file>`.
+  A local Xcode build usually carries a different build number, which tells
+  them apart; `devicectl` does not report where an app came from.
+- **The data is real.** Release ignores test scenarios, so the checks run
+  against the person's real account: only read and cancel, never save, delete
+  or sign in. No pre-decided permissions apply, so any alert fails the step.
+  Screenshots can show personal data such as a location: keep the report
+  private and off the pull request.
+
 ## Run
 
 Run an iOS, iPadOS or watchOS UI test on the Simulator recorded under
@@ -393,6 +434,35 @@ describe. Start the run only when Automation Mode is ready as described above.
 
 Keep the `.xcresult` and report as the skill describes.
 
+### Choose which UI tests a change runs
+
+UI tests stay in XCTest, which has no tags, so group them where `xcodebuild`
+can select them:
+
+- **Domain = test class.** Put each feature domain's UI tests in its own
+  classes (`InboxUITests`, `SettingsUITests`), so
+  `-only-testing:<target>/<class>` selects a domain.
+- **Smoke = a test plan.** A small `Smoke` test plan holds the launch and
+  main-navigation checks that every UI change runs. E2E, prompt and device
+  tests keep their own plans, as the sections above describe.
+- **A checked-in path map.** One file in the repository maps source paths to
+  the UI test classes that cover them, for example `Features/Inbox/` to
+  `InboxUITests`. The gate, written in Swift like the rest of the repository's
+  verification, compares the changed paths with the base branch, runs the
+  `Smoke` plan, then the mapped classes with `-only-testing`, all from one
+  `build-for-testing`. A change to a shared module, the launch seam, test
+  support code, or a path the map does not list runs the whole UI plan, as
+  does a `--full` option.
+- **Keep the map true.** A unit test in the gate fails when a UI test class is
+  missing from the map or the map names a class that no longer exists, so a
+  new test cannot silently drop out of selection.
+
+Report how many tests the selection ran out of the total and which paths chose
+them. Running fewer than every required plan changes the repository's gate, so
+use this only where the repository's rules adopt it, as
+[build reuse and results](xctest-and-ui-automation.md#build-reuse-and-results)
+says.
+
 ## Review smells
 
 | Smell | Consequence | Fix |
@@ -409,3 +479,6 @@ Keep the `.xcresult` and report as the skill describes.
 | Live or production network in UI tests | flaky and unsafe | fixture client at the API seam |
 | Copied tap sequences or oversized test files | brittle, hard to change | screen objects, files split by feature |
 | Retries in the pull request gate | hidden flakiness | owned flaky tests, retries only in E2E |
+| A run that leaves Reduce Motion, appearance, text size or a status-bar override changed | later unit and snapshot tests fail on a setting, not a bug | per-launch settings, restore in teardown or after the run |
+| A UI test class missing from the path map | it silently stops running | a gate test that checks the map against the test classes |
+| A failure with no step name or screenshot | rerun to find where it broke | named steps with a screenshot each |

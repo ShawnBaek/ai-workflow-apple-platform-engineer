@@ -214,6 +214,9 @@ private func answer(_ event: [String: Any], data: URL) throws -> (
   environment["APE_SIMULATOR_BUDGET"] = "2"
   // The fixture's own, empty resource queue, never the host's real one.
   environment["APE_QUEUE_HOME"] = data.appendingPathComponent("resource-queue").path
+  // Nor the host's own builds or memory pressure.
+  environment["APE_QUEUE_WATCH"] = ""
+  environment["APE_QUEUE_HOLD_BACK"] = "0"
   process.environment = environment
   // However long compiling the hook takes on a loaded host, the written Simulators stay fresh: a
   // date an hour ahead never ages past the cache's minute.

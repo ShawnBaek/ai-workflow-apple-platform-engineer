@@ -100,6 +100,98 @@ UI test target is included in the active scheme/test plan and that the named tes
 actually executed. Build success or a compiled test method is
 not pinch runtime evidence; report it as unrun when the target is excluded.
 
+## Leave device settings as you found them
+
+A UI run shares its Simulator with the unit tests, snapshot tests and other
+sessions that use the device next. A setting the run changes and leaves behind
+breaks them in ways that look like product bugs: a snapshot recorded with
+animations off, a layout test at the wrong text size, a test that waits for a
+transition Reduce Motion removed. Appium's xcuitest driver writes Reduce Motion
+into the device's `com.apple.Accessibility` preferences (`ReduceMotionEnabled`)
+when a session sets `appium:reduceMotion`, and the value stays after the
+session ends; an XCUITest run can leave the same kind of change.
+
+- Prefer settings that last only for one launch: language and region as launch
+  arguments, and accessibility behavior through the scenario, so no device
+  setting changes at all.
+- When a test must change a device-wide setting, such as
+  `XCUIDevice.shared.appearance`, restore it in `addTeardownBlock`, so a failure
+  still restores it.
+- When the host changes one, record its value first and restore it when the run
+  ends: `xcrun simctl ui <UDID> appearance`, `increase_contrast` and
+  `content_size` print the current value and set a new one;
+  `xcrun simctl status_bar <UDID> clear` removes a status-bar override.
+- Before a run whose results depend on these settings, such as a snapshot run,
+  read them on its device and stop with a clear message when one differs from
+  what the baselines were recorded with, instead of reporting image diffs.
+- Change settings only on the device the run owns under
+  [destination reuse](../../xcodebuild/SKILL.md#choose-and-reuse-a-simulator-destination),
+  never on another session's device.
+
+## Name steps and keep their evidence
+
+A failing UI test should say which step failed and show the screen at that
+step, without anyone rerunning it. Group each test into named Given/When/Then
+steps with
+[`XCTContext.runActivity(named:block:)`](https://developer.apple.com/documentation/xctest/xctcontext/runactivity(named:block:)),
+and attach a screenshot of each step's end state. This gives the readability
+and per-step screenshots that Gherkin and Appium reporters provide, in plain
+XCTest, with the steps and images stored in the `.xcresult`.
+
+```swift
+import XCTest
+
+extension XCTestCase {
+  /// Runs one named step and attaches a screenshot of the screen it ends on.
+  @MainActor
+  func step<Result>(
+    _ name: String,
+    in app: XCUIApplication,
+    _ body: () throws -> Result
+  ) rethrows -> Result {
+    try XCTContext.runActivity(named: name) { activity in
+      // Attach even when an assertion in the step fails.
+      defer {
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = name
+        screenshot.lifetime = .keepAlways
+        activity.add(screenshot)
+      }
+      return try body()
+    }
+  }
+}
+
+@MainActor
+final class InboxArchiveUITests: XCTestCase {
+  func testArchivingANoteRemovesItsRow() {
+    // The scenario sets the whole starting state; the steps start from it.
+    let inbox = InboxScreen.launch(.signedInInbox)
+    let row = inbox.row(id: "note-1")
+
+    step("Given the inbox shows one note", in: inbox.app) {
+      XCTAssertTrue(row.waitForExistence(timeout: 5))
+    }
+    step("When the note is archived", in: inbox.app) {
+      inbox.archive(id: "note-1")
+    }
+    step("Then its row is gone", in: inbox.app) {
+      XCTAssertTrue(row.waitForNonExistence(timeout: 5))
+    }
+  }
+}
+```
+
+`InboxScreen` is the screen object from
+[UI and end-to-end test architecture](ui-test-architecture.md). Name a step by
+the user-visible state or intent, not by the element tapped. Keep one
+assertion of the step's postcondition inside it, so the failing step and its
+screenshot match. An attachment's default lifetime deletes it when the test
+passes; `.keepAlways` keeps passing steps too, which a PR or QA reviewer needs
+but which makes the result bundle larger, so use it in UI tests and leave unit
+tests on the default. A screenshot can show personal or account data: an E2E
+or device run's screenshots stay in a private report, not a PR.
+
 ## Build reuse and results
 
 Reuse `build-for-testing` products when the source/dependency identity, project/container, scheme, configuration, toolchain, destination compatibility, and required built test targets match. A narrower or different `-only-testing` filter may reuse those products when the selected tests were already built. Rebuild for changed inputs or a missing test target; preserve the compatible `.xctestrun` and build manifest. For a gate that runs several test plans of one scheme, build once and run each plan with `test-without-building -testPlan <plan>` using the same `-derivedDataPath`, after confirming the products contain each plan's `.xctestrun` and test bundles.
@@ -107,3 +199,20 @@ Reuse `build-for-testing` products when the source/dependency identity, project/
 When a gate is slow, split its time into build and test from the logs and result bundle, and find the suites that dominate test time before changing what runs. In those suites, first replace fixed sleeps and over-long waits with condition-based waits, and remove avoidable animation settling time. Skipping a test plan whose inputs did not change, or running only the UI suites a change touches, changes the repository's required gate: do it only when the repository's own rules or the person's explicit instruction allow it, report what was skipped, and otherwise run every required plan.
 
 When a run fails, retain the raw `.xcresult`, extract a concise summary with the supported Xcode result tooling, and lead with the first actionable failure. Treat sandbox/CoreSimulator permission failures as host-environment problems, not failing application tests.
+
+Read the result bundle with `xcresulttool` (Xcode 16 or later; check
+`xcrun xcresulttool help` for yours) instead of scraping the console:
+
+| Need | Command |
+| --- | --- |
+| Overall result, counts, destinations and every failure | `xcrun xcresulttool get test-results summary --path <R>.xcresult` |
+| Each test's identifier and result | `xcrun xcresulttool get test-results tests --path <R>.xcresult` |
+| One test's named steps, in order, with their attachments | `xcrun xcresulttool get test-results activities --test-id <id> --path <R>.xcresult` |
+| The screenshots themselves, with a `manifest.json` | `xcrun xcresulttool export attachments --path <R>.xcresult --output-path <dir>`, adding `--test-id <id>` or `--only-failures` to narrow it |
+
+All of them print JSON. When the project wants one record per test, like an
+Appium suite's `result.json`, compose it from these commands in a Swift script
+or test-support target, per the skill's Swift-only rule: the test identifier,
+its result, steps completed out of the total, the first failing step and its
+message, and the paths of its exported screenshots. Report from that record
+and keep the `.xcresult` beside it as the source.
