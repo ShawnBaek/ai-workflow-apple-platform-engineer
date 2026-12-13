@@ -22,9 +22,22 @@ Both clients follow the same steps: the skills are `/name` in Claude Code and
 3. **E2E once at the end.** After the integrated build and tests pass, the E2E
    or UI suite runs once on one Simulator taken from the queue.
 
-The usual build and warning gates of
+Each branch agent writes in its own approved task workspace or worktree, under
+its own repository-writer lease when the guarded runtime is active
+([task workspaces](task-workspaces.md)). The merge agent takes the integration
+branch's lease; it never writes in a branch agent's workspace.
+
+The build and warning gates of
 [apple-platform-testing](../../apple-platform-testing/SKILL.md#build-and-warning-acceptance)
-still apply: they apply to the integrated patch, not to each branch.
+still apply, on the integrated patch:
+
+- The coordinator's no-build brief is the explicit no-build instruction that
+  gate allows, so a branch commit made in phase 1 is `Build Unverified`.
+  swift-format and lint still run on each branch: they are not builds.
+- A branch's pull request opens only after the integration build and tests
+  cover its content, including any integration fixes moved back into it. Its
+  evidence cites that integration build and says the build was of the merged
+  tree, not of the branch head alone.
 
 ## What every branch brief says
 
@@ -45,7 +58,9 @@ The coordinator puts these in every brief, so agents do not have to guess:
   entry by entry.
 - **Background waits.** Wrap every background wait in the
   [deadline wrapper](host-resources.md) (`<plugin>/hooks/deadline.sh`), and
-  start only one waiter per job. Never start duplicate waiters.
+  start only one waiter per job. Never start duplicate waiters. In Codex, or
+  without the plugin, bound the wait yourself as the deadline wrapper's page
+  describes.
 - **Completion report.** List what changed, the open questions, and anything the
   agent is unsure will compile, so the integration step knows where to look.
 
@@ -74,9 +89,10 @@ costs far less than finding it in the integrated build.
   more than one branch. Resolve them by keeping what each branch meant to add,
   not by picking one side.
 - **Tag every integration fix with its branch.** Start each fix commit on the
-  integration branch with the branch it belongs to: `[my-places-detail] Add
-  missing mock stub for fetchPlaces`. Then each fix can be split back into its
-  branch's pull request mechanically.
+  integration branch with the branch it belongs to, before the message in the
+  repository's usual style: `[my-places-detail] test: add missing mock stub for
+  fetchPlaces`. Then each fix can be split back into its branch's pull request
+  mechanically; drop the tag when the fix moves into that branch.
 
 The pull requests stay per branch, as
 [git-workflow](../../git-workflow/SKILL.md#plan-phase-sized-pull-requests)
@@ -99,7 +115,7 @@ not a pull request of its own unless the plan says so.
 
 ## What one run looked like
 
-On one shared Mac:
+One observed run on one shared Mac (an example, not a benchmark):
 
 - 19 branches were code-complete in about two hours, with no builds.
 - A merge-only agent combined 12 iOS branches in about 11 minutes, including a
