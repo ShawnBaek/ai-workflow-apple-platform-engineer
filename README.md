@@ -1,27 +1,35 @@
-# AI Workflow — Apple Platform Engineer
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme-design/cover-dark.png">
+  <img src="docs/readme-design/cover.png" width="936" alt="AI Workflow — Apple Platform Engineer. A request for a Saved screen becomes a Swift view and an Xcode preview.">
+</picture>
+
+**How I build Apple apps with Codex and Claude Code.**
+
+I start with one screen. I ask the agent to build it, show me the empty state in Xcode Preview and run the tests.
+
+<p><a href="#get-started">Install</a> · <a href="#your-first-task">First task</a> · <a href="docs/skills.md">All skills</a> · <a href="docs/updating.md">Update</a></p>
+
+## Your first task
+
+After installation, open your app repository and try the same request in either client.
+
+**[Codex](https://learn.chatgpt.com/docs/build-skills)**
 
 ```text
-  .-----------.
-  |    </>    |  APPLE PLATFORM
-  '-----+-----'  ENGINEER
-      __|__
+$apple-platform-engineer Add a saved-items screen. Show its empty state in Xcode Preview. Run the tests.
 ```
 
-**Agent skills for building iOS, iPadOS, watchOS and macOS apps with SwiftUI, UIKit and Xcode, in Claude Code and Codex.**
+**[Claude Code](https://code.claude.com/docs/en/skills)**
 
-Apple Platform Engineer gives your AI coding agent a practical workflow for native Apple apps. It helps the agent design, build, debug, test, and prepare reviewable changes using Apple documentation and Xcode tools. It is for developers and small teams working on new or existing Apple-platform projects.
+```text
+/apple-platform-engineer Add a saved-items screen. Show its empty state in Xcode Preview. Run the tests.
+```
+
+For this task, check the empty state before adding sample items. Building the app and running Simulator require macOS and Xcode.
 
 Claude Code and Codex are supported equally: the same skills and skill names (`/name` in Claude Code, `$name` in Codex), and the same install command with a different `-a` value. The skills are standard Agent Skills Markdown that other clients may load, but the collection supports and documents only these two, and its optional guarded runtime runs only with them.
 
 Previously **iOS Experts** (`ShawnBaek/iOS-experts`, which now redirects here).
-
-## What it helps you do
-
-- **Design before adding logic.** Explore real UI in Xcode Previews, or work from a Figma reference.
-- **Find the cause of slow UI.** Investigate scrolling, launch time, and memory use with focused measurements.
-- **Verify what changed.** Choose meaningful tests and capture screenshots or short recordings for review.
-- **Keep changes easy to review.** Break larger tasks into coherent PRs with relevant evidence.
-- **Keep development work organized.** Coordinate repository changes, Simulator use, and package/build resources.
 
 ## Get started
 
@@ -57,11 +65,6 @@ For a new environment, run **`$apple-platform-setup Set up this app for local de
 
 Open your app repository in the client you installed for. Start with **`apple-platform-engineer`**, the main skill's name, and describe what you want to build.
 
-| Client | Type in the chat |
-| --- | --- |
-| [Codex](https://learn.chatgpt.com/docs/build-skills) | `$apple-platform-engineer Add a saved-items screen and verify the empty state.` |
-| [Claude Code](https://code.claude.com/docs/en/skills) | `/apple-platform-engineer Add a saved-items screen and verify the empty state.` |
-
 Include your minimum OS, existing UI approach, reference apps and preferred style when known, and the proof you want. For open design choices, the agent clarifies missing preferences and researches useful references. For a focused task, use the same client prefix with one of these skills:
 
 | Task | Skill name |
@@ -75,6 +78,14 @@ Include your minimum OS, existing UI approach, reference apps and preferred styl
 For listing images and recorded previews, use **`$app-store-screenshots Prepare screenshots and a preview from this release build`** (Claude Code: `/app-store-screenshots`). Captures stay tied to the intended app version/build.
 
 See [all skills](docs/skills.md). Each skill supplies guidance; it does not require a separate agent.
+
+## What it helps you do
+
+- **Design before adding logic.** Explore real UI in Xcode Previews, or work from a Figma reference.
+- **Find the cause of slow UI.** Investigate scrolling, launch time, and memory use with focused measurements.
+- **Verify what changed.** Choose meaningful tests and capture screenshots or short recordings for review.
+- **Keep changes easy to review.** Break larger tasks into coherent PRs with relevant evidence.
+- **Keep development work organized.** Coordinate repository changes, Simulator use, and package/build resources.
 
 ## How the workflow works
 
