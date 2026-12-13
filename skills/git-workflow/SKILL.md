@@ -71,8 +71,8 @@ branch-retarget authority.
 
 When many branches are written in parallel and checked together on one
 integration branch, start each integration fix commit with its branch,
-`[branch]` before the usual message, so the fix can be moved back into that branch's PR. See
-[write first, integrate once](../agent-harness/references/parallel-integration.md#merge-early-merge-once).
+`[branch]` before the usual message, so the fix can be moved back into that
+branch's PR. See [write first, integrate once](../agent-harness/references/parallel-integration.md#merge-early-merge-once).
 
 ## Deliver a reviewable pull request
 

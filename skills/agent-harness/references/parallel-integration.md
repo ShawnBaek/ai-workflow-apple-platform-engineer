@@ -22,10 +22,17 @@ Both clients follow the same steps: the skills are `/name` in Claude Code and
 3. **E2E once at the end.** After the integrated build and tests pass, the E2E
    or UI suite runs once on one Simulator taken from the queue.
 
-Each branch agent writes in its own approved task workspace or worktree, under
-its own repository-writer lease when the guarded runtime is active
-([task workspaces](task-workspaces.md)). The merge agent takes the integration
-branch's lease; it never writes in a branch agent's workspace.
+Where the agents write depends on the mode:
+
+- **Standalone (the usual case for this workflow).** Each branch agent writes
+  in its own approved worktree or clone. Before dispatch, the coordinator
+  records who owns the shared files, such as the Xcode project file and the
+  localization catalog, as [task workspaces](task-workspaces.md) describes.
+- **Guarded runtime.** All worktrees of one repository still share one
+  repository-writer lease, so parallel branch writers do not fit inside one
+  guarded run. Run the write phase standalone, and use the guarded runtime for
+  the integration step, where the merge agent holds the one writer lease on the
+  integration branch.
 
 The build and warning gates of
 [apple-platform-testing](../../apple-platform-testing/SKILL.md#build-and-warning-acceptance)
