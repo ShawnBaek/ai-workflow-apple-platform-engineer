@@ -154,6 +154,9 @@ gives the order and each client's behavior.
    when coordinated resources are selected, scoped Apple resource leases. Run useful independent assignments alongside it;
    resource contention queues the affected operation in the
    [resource queue](../agent-harness/references/resource-queue.md), not the entire task.
+   When many agents write branches in parallel on one Mac, they write without
+   building and the merged result is built and tested once:
+   [write first, integrate once](../agent-harness/references/parallel-integration.md).
 5. Run the minimum checks justified by impact and risk. Every Swift change must
    pass [Swift format and compile acceptance](../apple-platform-testing/SKILL.md#swift-format-and-compile-acceptance):
    swift-format in the gate's recorded mode, lint, then a compile with no
