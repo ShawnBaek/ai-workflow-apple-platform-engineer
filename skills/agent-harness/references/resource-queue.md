@@ -91,6 +91,12 @@ An `urgent` request does not only go to the front of the line. When every slot o
 
 Queue with `--no-preempt` only for a step that cannot stop partway without harm, such as an App Store upload, an archive export or a migration. On a step nested with `--in` it also protects the ticket the step runs in, since taking that ticket back would take the step with it. Do not use it to keep a slot for convenience. A preempted command is not resumed: it ran partway, so check what it left, such as a booted Simulator, a half-written DerivedData folder or a partial export, before running it again.
 
+Many agents writing branches of one feature use the queue far less when they
+write without building and the merged result is built once: see
+[write first, integrate once](parallel-integration.md). A monitor that watches
+queue jobs should report only start, end, cancel and a stall, not every poll
+([watch jobs without noise](parallel-integration.md#watch-jobs-without-noise)).
+
 ## Builds outside the queue and a strained Mac
 
 Every pass over the queue also reads the Mac, so work that bypassed the queue and a Mac out of room slow the queue down instead of piling more on.

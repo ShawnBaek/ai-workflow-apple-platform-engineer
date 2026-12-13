@@ -69,6 +69,11 @@ order and marks the current PR. Each phase gets its own diff, checks,
 evidence, and review status. A stacked PR does not grant merge, force-push, or
 branch-retarget authority.
 
+When many branches are written in parallel and checked together on one
+integration branch, start each integration fix commit with its branch,
+`[branch] message`, so the fix can be moved back into that branch's PR. See
+[write first, integrate once](../agent-harness/references/parallel-integration.md#merge-early-merge-once).
+
 ## Deliver a reviewable pull request
 
 Keep the PR sequence explicit: inspect scope and status, implement, select minimum-sufficient verification, review the staged diff, commit only after the gate, push only after the gate, open the PR, publish authorized reviewer feedback, then verify remote SHA, CI/check status, and PR body/evidence/review links. Attach requested screenshots or video through a supported, verified evidence path; do not claim an attachment exists until its PR-visible location is checked. Continue this sequence when already authorized; do not end at “ready for your review” while the requested PR remains uncreated.

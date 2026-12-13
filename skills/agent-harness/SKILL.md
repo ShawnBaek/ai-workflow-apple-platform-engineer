@@ -24,6 +24,9 @@ or needed for coordinated shared-resource work. It pays for its setup when
 several agents or tasks share one host's checkout, build or Simulator capacity,
 or when an unattended run must stay inside one approved set of actions; one
 interactive agent on one task is usually better served by the standalone path.
+When many agents write branches of one feature at once, follow
+[write first, integrate once](references/parallel-integration.md): no builds
+while writing, one merge, one integrated build and test, E2E at the end.
 Do not silently leave an active guarded run to bypass a failed authorization or
 lease. Its supported adapters are Codex and Claude; portable Markdown does not
 imply arbitrary runtime adapters.

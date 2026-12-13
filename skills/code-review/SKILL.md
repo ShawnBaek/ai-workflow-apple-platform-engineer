@@ -28,6 +28,11 @@ Provide the accepted task requirements, relevant ADRs with their status/scope an
 
 The reviewer must not edit the reviewed source, project, index, or baseline. It may build, run, interact with, and capture the app through an explicitly supported test capability, using the configured resource coordinator when the guarded runtime is active and otherwise the [standalone ownership check](../agent-harness/references/project-customization.md#standalone-ownership-check). Source-read access alone does not grant Simulator/build ownership. If the runtime cannot grant the reviewer those scoped operations, use the existing authorized runner for the reviewer's exact scenario and label who executed it. Required source or fixture-code changes return to the writer and produce a new reviewed revision. Local scratch artifacts never replace that revision.
 
+When many branches are written without builds and integrated once, the
+coordinator reviews each branch's completion report as it arrives, before the
+merge, and sends defects back to that branch: see
+[review reports before integration](../agent-harness/references/parallel-integration.md#review-reports-before-integration).
+
 ## Bind the review to the actual change
 
 Read the PR's current base/head and changed paths. For a stack, review its actual predecessor base. Read relevant callers, models, and tests before judging a line in isolation. Bind findings to the reviewed commit and exact file/line or symbol. Compare the reported evidence with that revision.
